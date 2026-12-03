@@ -286,6 +286,40 @@ describe("StreamingResponseParser cache token metering", () => {
       }),
     );
   });
+
+  it("records a stream that reported zero usage and skips one that reported none", async () => {
+    const requestContext: RequestContext = {
+      url: "http://localhost:4000/v1/chat/completions",
+      method: "POST",
+      headers: {},
+      body: null,
+      startTime: Date.now(),
+      metadata: {},
+    };
+    const parse = (requestId: string, lines: string[]) =>
+      new StreamingResponseParser(requestId, "openai/gpt-4o-mini", requestContext, 125).parseStream(
+        streamFromText([...lines, "data: [DONE]", ""].join("\n")),
+      );
+
+    await parse("req-stream-008", [
+      'data: {"choices":[{"delta":{"content":"hello"}}]}',
+      'data: {"choices":[{"finish_reason":"stop"}]}',
+    ]);
+    await parse("req-stream-009", [
+      'data: {"choices":[{"finish_reason":"stop"}]}',
+      'data: {"choices":[],"usage":{"prompt_tokens":0,"completion_tokens":0,"total_tokens":0}}',
+    ]);
+
+    expect(trackUsageAsync).toHaveBeenCalledTimes(1);
+    expect(trackUsageAsync).toHaveBeenCalledWith(
+      expect.objectContaining({
+        requestId: "req-stream-009",
+        promptTokens: 0,
+        completionTokens: 0,
+        totalTokens: 0,
+      }),
+    );
+  });
 });
 
 describe("StreamingResponseParser job attribution", () => {

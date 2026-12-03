@@ -1,3 +1,4 @@
+import { VERSION } from "@anthropic-ai/sdk/version";
 import {
   createReveniumConfig,
   installRoutingFetch,
@@ -103,6 +104,22 @@ const TOOL_USE_SSE_EVENTS = [
   },
   { type: "message_stop" },
 ];
+
+function threadUnsupportedResponse(): Response {
+  return new Response(
+    JSON.stringify({
+      type: "error",
+      error: {
+        type: "invalid_request_error",
+        message: "This request cannot run on a thread",
+        details: { error_code: "thread_unsupported_request", unsupported: ["thread"] },
+      },
+    }),
+    { status: 400, headers: { "content-type": "application/json" } },
+  );
+}
+
+const itOnSdk1 = Number(VERSION.split(".")[0]) >= 1 ? it : it.skip;
 
 function sequence(responses: (() => Response)[]): () => Response {
   let index = 0;
@@ -459,6 +476,36 @@ describe("beta.messages.toolRunner", () => {
     expect(new Set(bodies.map((body) => body.transactionId)).size).toBe(2);
     expect(bodies.every((body) => body.isStreamed === true)).toBe(true);
   });
+
+  itOnSdk1(
+    "meters a turn the platform rejects as one error and each re-sent turn once",
+    async () => {
+      const bodies = installRoutingFetch(
+        sequence([threadUnsupportedResponse, sseResponseFrom(TOOL_USE_SSE_EVENTS), sseResponse]),
+      );
+
+      const runner = createClient().beta.messages.toolRunner({
+        ...REQUEST,
+        tools: [ECHO_TOOL],
+        stream: true,
+      } as any);
+
+      expect((await runner.runUntilDone()).stop_reason).toBe("end_turn");
+      await settle();
+      expect(
+        bodies.map(({ stopReason, isStreamed, outputTokenCount }) => ({
+          stopReason,
+          isStreamed,
+          outputTokenCount,
+        })),
+      ).toEqual([
+        { stopReason: "ERROR", isStreamed: true, outputTokenCount: 0 },
+        { stopReason: "END_SEQUENCE", isStreamed: true, outputTokenCount: 7 },
+        { stopReason: "END", isStreamed: true, outputTokenCount: 7 },
+      ]);
+      expect(new Set(bodies.map((body) => body.transactionId)).size).toBe(3);
+    },
+  );
 });
 
 describe("regular messages.create after the beta patch", () => {

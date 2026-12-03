@@ -188,6 +188,50 @@ export function createJsonResponse(body: unknown, status = 200): Response {
   });
 }
 
+export function createMp4Box(
+  type: string,
+  payload: Buffer,
+  { largesize = false }: { largesize?: boolean } = {},
+): Buffer {
+  const header = Buffer.alloc(largesize ? 16 : 8);
+  const size = header.length + payload.length;
+  header.writeUInt32BE(largesize ? 1 : size, 0);
+  header.write(type, 4, "latin1");
+  if (largesize) header.writeBigUInt64BE(BigInt(size), 8);
+  return Buffer.concat([header, payload]);
+}
+
+function createMovieHeader(timescale: number, duration: number, version: 0 | 1): Buffer {
+  const payload = Buffer.alloc(version === 1 ? 112 : 100);
+  payload.writeUInt8(version, 0);
+  if (version === 1) {
+    payload.writeUInt32BE(timescale, 20);
+    payload.writeBigUInt64BE(BigInt(duration), 24);
+  } else {
+    payload.writeUInt32BE(timescale, 12);
+    payload.writeUInt32BE(duration, 16);
+  }
+  return createMp4Box("mvhd", payload);
+}
+
+export function createMp4Video({
+  timescale,
+  duration,
+  mvhdVersion = 0,
+  boxesBeforeMovie = [],
+}: {
+  timescale: number;
+  duration: number;
+  mvhdVersion?: 0 | 1;
+  boxesBeforeMovie?: Buffer[];
+}): Buffer {
+  return Buffer.concat([
+    createMp4Box("ftyp", Buffer.from("isom\0\0\x02\0isomiso2mp41", "latin1")),
+    ...boxesBeforeMovie,
+    createMp4Box("moov", createMovieHeader(timescale, duration, mvhdVersion)),
+  ]);
+}
+
 export function createSseResponse(events: unknown[]): Response {
   return new Response(events.map((event) => `data: ${JSON.stringify(event)}\n\n`).join(""), {
     status: 200,

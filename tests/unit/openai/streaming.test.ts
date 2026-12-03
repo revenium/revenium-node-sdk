@@ -1,4 +1,5 @@
 import OpenAI from "openai";
+import { Stream } from "openai/core/streaming";
 import type { ProviderInfo } from "../../../src/openai/provider-detection";
 import { createReveniumConfig } from "../../helpers/fixtures";
 
@@ -26,6 +27,7 @@ describe("StreamingWrapper metering", () => {
     choices: [],
     usage: { prompt_tokens: 15, completion_tokens: 5, total_tokens: 20 },
   };
+  const meteredUsage = { inputTokenCount: 15, outputTokenCount: 5, totalTokenCount: 20 };
 
   function contentChunk(): Record<string, unknown> {
     return { choices: [{ index: 0, delta: { content: "hi" }, finish_reason: null }] };
@@ -46,12 +48,29 @@ describe("StreamingWrapper metering", () => {
     );
   }
 
-  function streamOf(chunks: Array<Record<string, unknown>>): jest.Mock {
-    return jest.fn().mockImplementation(async function* () {
+  function chunksOf(
+    chunks: Array<Record<string, unknown>>,
+  ): AsyncGenerator<OpenAI.ChatCompletionChunk> {
+    return (async function* () {
       for (const chunk of chunks) {
-        yield chunk;
+        yield chunk as unknown as OpenAI.ChatCompletionChunk;
       }
-    });
+    })();
+  }
+
+  function streamOf(chunks: Array<Record<string, unknown>>): jest.Mock {
+    return jest.fn().mockImplementation(() => chunksOf(chunks));
+  }
+
+  async function drain(
+    stream: AsyncIterable<OpenAI.ChatCompletionChunk>,
+  ): Promise<OpenAI.ChatCompletionChunk[]> {
+    const received: OpenAI.ChatCompletionChunk[] = [];
+    for await (const chunk of stream) {
+      received.push(chunk);
+    }
+    await flushPromises();
+    return received;
   }
 
   async function meterStream(
@@ -70,12 +89,7 @@ describe("StreamingWrapper metering", () => {
   }
 
   async function meterStreamFrom(create: jest.Mock, options: StreamOptions = {}): Promise<void> {
-    const stream = await openStream(create, options);
-
-    for await (const chunk of stream) {
-      expect(chunk).toBeDefined();
-    }
-    await flushPromises();
+    await drain(await openStream(create, options));
   }
 
   beforeEach(async () => {
@@ -238,26 +252,32 @@ describe("StreamingWrapper metering", () => {
     );
   });
 
-  describe("caller-visible stream", () => {
-    const meteredUsage = { inputTokenCount: 15, outputTokenCount: 5, totalTokenCount: 20 };
+  it("meters a rejection before the stream exists once as ERROR", async () => {
+    const create = jest.fn().mockRejectedValue(new Error("stream rejected"));
 
+    await expect(openStream(create)).rejects.toThrow("stream rejected");
+    await flushPromises();
+
+    expect(sendToRevenium).toHaveBeenCalledTimes(1);
+    expect(sendToRevenium).toHaveBeenCalledWith(
+      expect.objectContaining({ stopReason: "ERROR", isStreamed: true, model: "gpt-4.1-nano" }),
+      expect.anything(),
+    );
+  });
+
+  describe("caller-visible stream", () => {
     async function receiveStream(
       create: jest.Mock,
       streamOptions?: OpenAI.ChatCompletionStreamOptions,
     ): Promise<OpenAI.ChatCompletionChunk[]> {
-      const stream = await buildInterface(create).createStreaming({
-        model: "gpt-4.1-nano",
-        messages: [{ role: "user", content: "hello" }],
-        stream: true,
-        stream_options: streamOptions,
-      });
-
-      const received: OpenAI.ChatCompletionChunk[] = [];
-      for await (const chunk of stream) {
-        received.push(chunk);
-      }
-      await flushPromises();
-      return received;
+      return drain(
+        await buildInterface(create).createStreaming({
+          model: "gpt-4.1-nano",
+          messages: [{ role: "user", content: "hello" }],
+          stream: true,
+          stream_options: streamOptions,
+        }),
+      );
     }
 
     it("hides the injected usage chunk from a caller who did not request usage", async () => {
@@ -591,6 +611,255 @@ describe("StreamingWrapper metering", () => {
           requestDuration: headersWaitMs + firstTokenWaitMs,
           timeToFirstToken: headersWaitMs + firstTokenWaitMs,
         }),
+        expect.anything(),
+      );
+    });
+  });
+
+  describe("create with stream: true", () => {
+    const providerChunks = () => [contentChunk(), finishChunk("stop"), usageChunk];
+
+    function abortableChunks(signal: AbortSignal): AsyncGenerator<OpenAI.ChatCompletionChunk> {
+      return (async function* () {
+        for (const chunk of providerChunks()) {
+          if (signal.aborted) return;
+          yield chunk as unknown as OpenAI.ChatCompletionChunk;
+        }
+      })();
+    }
+
+    function streamedCreate(
+      create: jest.Mock,
+      overrides: Partial<OpenAI.ChatCompletionCreateParamsStreaming> = {},
+      providerInfo?: ProviderInfo,
+    ): Promise<Stream<OpenAI.ChatCompletionChunk>> {
+      return buildInterface(create, providerInfo).create({
+        model: "gpt-4.1-nano",
+        messages: [{ role: "user", content: "hello" }],
+        stream: true,
+        ...overrides,
+      });
+    }
+
+    it("returns the provider stream itself with its controller intact", async () => {
+      const controller = new AbortController();
+      const providerStream = {
+        controller,
+        iterator: () => chunksOf(providerChunks()),
+        [Symbol.asyncIterator]() {
+          return this.iterator();
+        },
+      };
+
+      const stream = await streamedCreate(jest.fn().mockResolvedValue(providerStream));
+      await flushPromises();
+
+      expect(stream).toBe(providerStream);
+      expect(stream.controller).toBe(controller);
+      expect(sendToRevenium).not.toHaveBeenCalled();
+
+      await drain(stream);
+
+      expect(sendToRevenium).toHaveBeenCalledTimes(1);
+      expect(sendToRevenium).toHaveBeenCalledWith(
+        expect.objectContaining({ ...meteredUsage, isStreamed: true, stopReason: "END" }),
+        expect.anything(),
+      );
+    });
+
+    it("meters a real OpenAI Stream drained through its own read path", async () => {
+      const providerStream = new Stream(() => chunksOf(providerChunks()), new AbortController());
+
+      await drain(await streamedCreate(jest.fn().mockResolvedValue(providerStream)));
+
+      expect(sendToRevenium).toHaveBeenCalledTimes(1);
+      expect(sendToRevenium).toHaveBeenCalledWith(
+        expect.objectContaining({ ...meteredUsage, isStreamed: true, stopReason: "END" }),
+        expect.anything(),
+      );
+    });
+
+    it("meters a real OpenAI Stream split with tee() once", async () => {
+      const providerStream = new Stream(() => chunksOf(providerChunks()), new AbortController());
+
+      const stream = await streamedCreate(jest.fn().mockResolvedValue(providerStream));
+      const [left, right] = stream.tee();
+      const [leftChunks, rightChunks] = await Promise.all([drain(left), drain(right)]);
+
+      expect(leftChunks).toEqual(rightChunks);
+      expect(sendToRevenium).toHaveBeenCalledTimes(1);
+      expect(sendToRevenium).toHaveBeenCalledWith(
+        expect.objectContaining({ ...meteredUsage, isStreamed: true, stopReason: "END" }),
+        expect.anything(),
+      );
+    });
+
+    it("meters a real OpenAI Stream read through toReadableStream() once", async () => {
+      const providerStream = new Stream(() => chunksOf(providerChunks()), new AbortController());
+
+      const stream = await streamedCreate(jest.fn().mockResolvedValue(providerStream));
+      const reader = stream.toReadableStream().getReader();
+      let read = await reader.read();
+      while (!read.done) read = await reader.read();
+      await flushPromises();
+
+      expect(sendToRevenium).toHaveBeenCalledTimes(1);
+      expect(sendToRevenium).toHaveBeenCalledWith(
+        expect.objectContaining({ ...meteredUsage, isStreamed: true, stopReason: "END" }),
+        expect.anything(),
+      );
+    });
+
+    it("delivers the chunks the raw client would deliver", async () => {
+      const withoutUsage = await drain(await streamedCreate(streamOf(providerChunks())));
+      const withUsage = await drain(
+        await streamedCreate(streamOf(providerChunks()), {
+          stream_options: { include_usage: true },
+        }),
+      );
+
+      expect(withoutUsage).toEqual([contentChunk(), finishChunk("stop")]);
+      expect(withUsage).toEqual(providerChunks());
+    });
+
+    it("hides the usage chunk from a caller who explicitly disabled include_usage", async () => {
+      const received = await drain(
+        await streamedCreate(streamOf(providerChunks()), {
+          stream_options: { include_usage: false },
+        }),
+      );
+
+      expect(received).toEqual([contentChunk(), finishChunk("stop")]);
+    });
+
+    it("asks the provider for usage while keeping the caller's stream options", async () => {
+      const create = streamOf(providerChunks());
+      const callerParams = {
+        stream_options: { include_obfuscation: false },
+        usageMetadata: { traceId: "trace-1" },
+      };
+
+      await drain(await streamedCreate(create, callerParams));
+
+      expect(create).toHaveBeenCalledWith(
+        expect.objectContaining({
+          stream: true,
+          stream_options: { include_obfuscation: false, include_usage: true },
+        }),
+      );
+      expect(create.mock.calls[0][0]).not.toHaveProperty("usageMetadata");
+    });
+
+    it("meters a stream without usage as zero tokens with a real stop reason, never ERROR", async () => {
+      await drain(await streamedCreate(streamOf([contentChunk(), finishChunk("stop")])));
+
+      expect(sendToRevenium).toHaveBeenCalledTimes(1);
+      expect(sendToRevenium).toHaveBeenCalledWith(
+        expect.objectContaining({ totalTokenCount: 0, stopReason: "END", isStreamed: true }),
+        expect.anything(),
+      );
+    });
+
+    it("meters an abandoned stream once as CANCELLED", async () => {
+      const stream = await streamedCreate(streamOf(providerChunks()));
+
+      for await (const chunk of stream) {
+        expect(chunk).toBeDefined();
+        break;
+      }
+      await flushPromises();
+
+      expect(sendToRevenium).toHaveBeenCalledTimes(1);
+      expect(sendToRevenium).toHaveBeenCalledWith(
+        expect.objectContaining({ stopReason: "CANCELLED", isStreamed: true }),
+        expect.anything(),
+      );
+    });
+
+    it("meters a stream that throws mid-flight as ERROR", async () => {
+      const create = jest.fn().mockImplementation(async function* () {
+        yield contentChunk();
+        throw new Error("stream broke");
+      });
+
+      const stream = await streamedCreate(create);
+
+      await expect(drain(stream)).rejects.toThrow("stream broke");
+      await flushPromises();
+
+      expect(sendToRevenium).toHaveBeenCalledTimes(1);
+      expect(sendToRevenium).toHaveBeenCalledWith(
+        expect.objectContaining({ stopReason: "ERROR", isStreamed: true }),
+        expect.anything(),
+      );
+    });
+
+    it("sends no extra record when the returned stream is iterated again", async () => {
+      const providerStream = {
+        iterator: () => chunksOf(providerChunks()),
+        [Symbol.asyncIterator]() {
+          return this.iterator();
+        },
+      };
+
+      const stream = await streamedCreate(jest.fn().mockResolvedValue(providerStream));
+      await drain(stream);
+      await drain(stream);
+
+      expect(sendToRevenium).toHaveBeenCalledTimes(1);
+      expect(sendToRevenium).toHaveBeenCalledWith(
+        expect.objectContaining({ ...meteredUsage, stopReason: "END" }),
+        expect.anything(),
+      );
+    });
+
+    it("meters a real OpenAI Stream aborted through its controller as CANCELLED", async () => {
+      const controller = new AbortController();
+      const providerStream = new Stream(() => abortableChunks(controller.signal), controller);
+
+      const stream = await streamedCreate(jest.fn().mockResolvedValue(providerStream));
+
+      const seen: OpenAI.ChatCompletionChunk[] = [];
+      for await (const chunk of stream) {
+        seen.push(chunk);
+        stream.controller.abort();
+      }
+      await flushPromises();
+
+      expect(seen).toHaveLength(1);
+      expect(controller.signal.aborted).toBe(true);
+      expect(sendToRevenium).toHaveBeenCalledTimes(1);
+      expect(sendToRevenium).toHaveBeenCalledWith(
+        expect.objectContaining({ stopReason: "CANCELLED", isStreamed: true }),
+        expect.anything(),
+      );
+    });
+
+    it("meters a rejection before the stream exists once as ERROR", async () => {
+      const create = jest.fn().mockRejectedValue(new Error("stream rejected"));
+
+      await expect(streamedCreate(create)).rejects.toThrow("stream rejected");
+      await flushPromises();
+
+      expect(sendToRevenium).toHaveBeenCalledTimes(1);
+      expect(sendToRevenium).toHaveBeenCalledWith(
+        expect.objectContaining({ stopReason: "ERROR", isStreamed: true, model: "gpt-4.1-nano" }),
+        expect.anything(),
+      );
+    });
+
+    it("meters an Azure streamed create under Azure with the provider's tokens", async () => {
+      await drain(
+        await streamedCreate(
+          streamOf(providerChunks()),
+          {},
+          { provider: Provider.AZURE_OPENAI, isAzure: true },
+        ),
+      );
+
+      expect(sendToRevenium).toHaveBeenCalledTimes(1);
+      expect(sendToRevenium).toHaveBeenCalledWith(
+        expect.objectContaining({ provider: "Azure", totalTokenCount: 20, isStreamed: true }),
         expect.anything(),
       );
     });

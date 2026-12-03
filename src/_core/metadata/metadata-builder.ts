@@ -294,9 +294,10 @@ export function mergeMetadata(...sources: (UsageMetadata | undefined)[]): UsageM
   return result;
 }
 
-export function extractMetadata<T extends Record<string, unknown>>(
+export function resolveCallMetadata<T extends object>(
   params: T & { usageMetadata?: UsageMetadata },
+  explicit?: UsageMetadata,
 ): { metadata: UsageMetadata | undefined; cleanParams: Omit<T, "usageMetadata"> } {
   const { usageMetadata, ...cleanParams } = params;
-  return { metadata: usageMetadata, cleanParams: cleanParams as Omit<T, "usageMetadata"> };
+  return { metadata: explicit ?? usageMetadata, cleanParams };
 }

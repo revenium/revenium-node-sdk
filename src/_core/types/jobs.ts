@@ -10,6 +10,12 @@ export interface JobOutcome {
   reportedBy?: string;
 }
 
+export interface JobAgent {
+  id: string;
+  displayName: string;
+  telemetryKey: string;
+}
+
 export interface JobResource {
   id: string;
   label: string;
@@ -31,6 +37,7 @@ export interface JobResource {
   outcomeUpdateCount?: number;
   outcomeUpdatedAt?: string | null;
   outcomeUpdatedBy?: string | null;
+  agent?: JobAgent | null;
 }
 
 export interface JobOutcomeAmendment extends Partial<JobOutcome> {

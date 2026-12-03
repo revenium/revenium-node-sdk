@@ -1,9 +1,16 @@
-import type { AnthropicClientFactory } from "../../helpers/anthropic-metering";
+import type {
+  AnthropicClientFactory,
+  AnthropicClientSource,
+  MeteringResult,
+} from "../../helpers/anthropic-metering";
 import {
   DIRECT_BASE_URL,
+  REQUEST,
   differingKeys,
+  jsonResponse,
   setupAnthropicMetering,
 } from "../../helpers/anthropic-metering";
+import { installRoutingFetch, settle, waitForMetering } from "../../helpers/fixtures";
 
 const BEDROCK_BASE_URL = "https://bedrock-runtime.us-east-1.amazonaws.com";
 const VERTEX_BASE_URL = "https://us-east5-aiplatform.googleapis.com/v1";
@@ -41,6 +48,12 @@ const CLOUD_CLIENTS: [string, string, AnthropicClientFactory][] = [
 ];
 
 const harness = setupAnthropicMetering();
+
+const VERTEX_CALLS: [string, (client: AnthropicClientSource) => Promise<MeteringResult>][] = [
+  ["messages.create with stream", harness.meterStreamingCreate],
+  ["messages.stream", harness.meterStreamHelper],
+  ["beta.messages.create", harness.meterBetaCall],
+];
 
 describe("messages.create", () => {
   it.each(CLOUD_BASE_URLS)("labels %s as %s exactly once", async (baseUrl, provider) => {
@@ -83,6 +96,34 @@ describe("cloud SDK clients", () => {
     const { body, bodies } = await harness.meterNonStreamingCall(factory);
 
     expect(body).toMatchObject({ provider, modelSource: "ANTHROPIC" });
+    expect(bodies).toHaveLength(1);
+  });
+
+  it.each(VERTEX_CALLS)(
+    "meters AnthropicVertex %s as Google exactly once",
+    async (_surface, meter) => {
+      const { body, bodies } = await meter(createVertexClient("us-east5"));
+
+      expect(body).toMatchObject({ provider: "Google", modelSource: "ANTHROPIC" });
+      expect(bodies).toHaveLength(1);
+    },
+  );
+
+  it("meters an AnthropicBedrock call the caller already aborted once as cancelled", async () => {
+    const bodies = installRoutingFetch(jsonResponse);
+    const client = await createBedrockClient();
+    const controller = new AbortController();
+    controller.abort();
+
+    await expect(
+      client.messages.create(REQUEST as never, { signal: controller.signal }),
+    ).rejects.toThrow();
+
+    expect(await waitForMetering(bodies)).toMatchObject({
+      provider: "AWS",
+      stopReason: "CANCELLED",
+    });
+    await settle();
     expect(bodies).toHaveLength(1);
   });
 });

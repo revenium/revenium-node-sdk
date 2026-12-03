@@ -54,7 +54,7 @@ npm install google-auth-library       # For Google Vertex AI
 npm install @fal-ai/client            # For fal.ai
 ```
 
-CI runs the unit suite on Node 22 against `openai` 7.x, `@anthropic-ai/sdk` 0.129.x, `@google/genai` 2.x and `@fal-ai/client` 1.10.x, on Node 20 against `openai` 6.x, and on Node 18 against `openai` 6.x and `@google/genai` 1.x, which are the newest majors those runtimes support.
+CI runs the unit suite on Node 22 against `openai` 7.x, `@anthropic-ai/sdk` 0.129.x, `@google/genai` 2.x and `@fal-ai/client` 1.10.x, on Node 20 against `openai` 6.x, and on Node 18 against `openai` 6.x and `@google/genai` 1.x, which are the newest majors those runtimes support. Two more Node 22 runs use the newest published `@anthropic-ai/sdk`, one with the pinned `@anthropic-ai/bedrock-sdk` and `@anthropic-ai/vertex-sdk` and one with the newest of those too.
 
 ### Configuration
 
@@ -87,6 +87,7 @@ const response = await client
   .create({
     model: "gpt-4o-mini",
     messages: [{ role: "user", content: "Hello!" }],
+    usageMetadata: { subscriber: { id: "user-123" } },
   });
 ```
 
@@ -142,6 +143,8 @@ const response = await client
 ```
 
 Azure is auto-detected when `AZURE_OPENAI_API_KEY` and `AZURE_OPENAI_ENDPOINT` are set.
+
+Azure OpenAI image and audio calls are priced when the deployment name contains the model name (for example `my-dall-e-3` or `whisper-eastus`). A deployment whose name does not (for example `acme-prod-images`) is still recorded under its deployment name and stays unpriced. A deployment is priced by the model its name points to, so a deployment named for one model that serves another is priced as the model in its name.
 
 ### Quick Start - Google Vertex AI
 
@@ -248,20 +251,22 @@ Go-aligned client pattern with Azure auto-detection:
 
 **Client Methods:**
 
-| Method                                                                 | Description                                                  |
-| ---------------------------------------------------------------------- | ------------------------------------------------------------ |
-| `chat().completions().create(params, metadata?)`                       | Chat completion                                              |
-| `chat().completions().createStreaming(params, metadata?)`              | Streamed chat completion                                     |
-| `chat().completions().parse(params, metadata?)`                        | Chat completion with structured output                       |
-| `responses().create(params, metadata?)`                                | Responses API call, streamed with `stream: true`             |
-| `responses().createStreaming(params, metadata?)`                       | Streamed Responses API call                                  |
-| `responses().parse(params, metadata?)`                                 | Responses API call with structured output                    |
-| `responses().retrieve(id, metadata?)`                                  | Collect a background response                                |
-| `embeddings().create(params, metadata?)`                               | Embeddings                                                   |
-| `images().generate(params)`, `edit(params)`, `createVariation(params)` | Image generation, edit and variation                         |
-| `audio().transcriptions`, `translations`, `speech` `.create(params)`   | Transcription, translation and text-to-speech                |
-| `decisions().create(params, metadata?)`                                | Decisions API call (requires `openai` >= 7.30.0)             |
-| `getUnderlyingClient()`                                                | Get the raw `OpenAI` or `AzureOpenAI` instance (not metered) |
+| Method                                                                                                  | Description                                                  |
+| ------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------ |
+| `chat().completions().create(params, metadata?)`                                                        | Chat completion, streamed with `stream: true`                |
+| `chat().completions().createStreaming(params, metadata?)`                                               | Streamed chat completion                                     |
+| `chat().completions().parse(params, metadata?)`                                                         | Chat completion with structured output                       |
+| `responses().create(params, metadata?)`                                                                 | Responses API call, streamed with `stream: true`             |
+| `responses().createStreaming(params, metadata?)`                                                        | Streamed Responses API call                                  |
+| `responses().parse(params, metadata?)`                                                                  | Responses API call with structured output                    |
+| `responses().retrieve(id, metadata?)`                                                                   | Collect a background response                                |
+| `embeddings().create(params, metadata?)`                                                                | Embeddings                                                   |
+| `images().generate(params, metadata?)`, `edit(params, metadata?)`, `createVariation(params, metadata?)` | Image generation, edit and variation                         |
+| `audio().transcriptions`, `translations`, `speech` `.create(params, metadata?)`                         | Transcription, translation and text-to-speech                |
+| `decisions().create(params, metadata?)`                                                                 | Decisions API call (requires `openai` >= 7.30.0)             |
+| `getUnderlyingClient()`                                                                                 | Get the raw `OpenAI` or `AzureOpenAI` instance (not metered) |
+
+For OpenAI and Azure OpenAI, chat, embeddings, Responses, Decisions, images and audio accept usage metadata either as `usageMetadata` inside the request or as the second argument `metadata`. TypeScript accepts it inside image generate and edit requests from `openai` 5.10.0; on earlier versions pass it as the second argument for those two calls. When a second argument is passed, it is used whole and `usageMetadata` inside the request is ignored. The `usageMetadata` key is never sent to OpenAI or Azure OpenAI.
 
 #### Structured outputs and Decisions
 
@@ -346,14 +351,26 @@ Auto-initializes on import. Manual control available:
 | `isInitialized()`    | Check initialization status                         |
 | `getStatus()`        | Get detailed status including circuit breaker state |
 | `reset()`            | Reset middleware and circuit breaker                |
+| `anthropicReady()`   | After init, settles once every client is patched    |
 
 The host serving Claude is detected from the Anthropic client's `baseURL`: `services.ai.azure.com`
-and its subdomains meter as `provider: "Foundry"`, the AWS Bedrock runtime hosts used by
-`AnthropicBedrock` as `"AWS"`, the Vertex AI `aiplatform.googleapis.com` hosts used by
-`AnthropicVertex` as `"Google"`, and every other host as `"Anthropic"`. A Foundry, Bedrock or
-Vertex AI endpoint reached through a proxy or gateway hostname meters as `"Anthropic"`, since only
-the configured `baseURL` is visible to the client. `modelSource` is `ANTHROPIC` in every case, and
-no other payload field changes.
+and its subdomains meter as `provider: "Foundry"`, the AWS Bedrock runtime and Bedrock Mantle
+hosts used by `AnthropicBedrock` and `AnthropicBedrockMantle` as `"AWS"`, the Vertex AI
+`aiplatform.googleapis.com` hosts used by `AnthropicVertex` as `"Google"`, and every other host as
+`"Anthropic"`. A Foundry, Bedrock or Vertex AI endpoint reached through a proxy or gateway hostname
+meters as `"Anthropic"`, since only the configured `baseURL` is visible to the client.
+`modelSource` is `ANTHROPIC` in every case, and no other payload field changes.
+
+`AnthropicBedrock`, `AnthropicVertex` and `AnthropicFoundry` are metered whether they share the
+application's copy of `@anthropic-ai/sdk` or the package manager installed a separate copy for
+them, as it does when the application's `@anthropic-ai/sdk` is outside the range
+`@anthropic-ai/bedrock-sdk`, `@anthropic-ai/vertex-sdk` or `@anthropic-ai/foundry-sdk` supports. In
+the ES module build, such a separate copy is patched a moment after initialization;
+`await anthropicReady()` after initialization and before the first Bedrock, Vertex or Foundry call
+so that call is metered too; called before initialization, it resolves at once. In the CommonJS
+build it is already patched when initialization returns. The middleware loads these three packages by name at run time, so an application bundled with esbuild or webpack, for
+example through the AWS CDK `NodejsFunction`, must mark them as external and install them next to
+the bundle; a bundled copy is invisible to the middleware and its calls go unmetered.
 
 `client.beta.messages` emits the same usage records as `client.messages`: `create` (streamed or
 not), `stream`, `parse` and `toolRunner` each produce exactly one record per model call, whether
@@ -430,6 +447,10 @@ Same Go-aligned client pattern as OpenAI:
 | `IsInitialized()`     | Check if middleware is initialized                                                                                                     |
 | `Reset()`             | Reset the global client (useful for testing)                                                                                           |
 
+`chat().completions().create(params, metadata?)` and `chat().completions().createStreaming(params, metadata?)` accept usage metadata as `usageMetadata` inside the request at runtime, or as the second argument. TypeScript callers pass it as the second argument. When a second argument is passed, it is used whole. The `usageMetadata` key is never sent to Perplexity.
+
+`chat().completions().create(params, metadata?)` with `stream: true` returns the provider stream, with its `controller`, `tee()` and `toReadableStream()`, and once the stream is read sends one record with the tokens and cost Perplexity reported.
+
 ### fal.ai
 
 Enterprise wrapper for fal.ai's multi-modal platform (images, video, audio, LLM) with automatic metering:
@@ -486,6 +507,8 @@ HTTP client patching for LiteLLM proxy:
 | `isMiddlewareInitialized()` | Check initialization status           |
 | `getStatus()`               | Get status including proxy URL        |
 | `reset()`                   | Reset all state                       |
+
+Streamed chats sent through the proxy with a JSON string body always ask it for usage (`stream_options.include_usage`), so their record carries the tokens the proxy reports. The usage-only chunk reaches the caller only when the request asked for `include_usage`. A stream that ends without usage from the proxy sends no record and logs a warning once per process. A backend behind the proxy that rejects `stream_options`, such as Azure OpenAI On Your Data, answers these streamed chats with an error.
 
 #### LiteLLM per-request tagging headers
 
@@ -661,15 +684,16 @@ A call is refused when either source reports a breach: the cost controls polled 
 
 ### Environment variables
 
-| Variable                        | Required            | Description                                                                                                                                                                                  |
-| ------------------------------- | ------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `REVENIUM_METERING_API_KEY`     | Yes                 | Revenium API key (starts with `hak_` or `rev_`). The `_METERING_` infix is load-bearing.                                                                                                     |
-| `REVENIUM_TEAM_ID`              | Yes for enforcement | Hashed team ID, or `reveniumTeamId` passed to `Initialize(config)`. If neither is set, the engine starts dormant (warns once, skips cost control fetch) and all provider calls pass through. |
-| `REVENIUM_ENFORCEMENT_BASE_URL` | No                  | Host base for the enforcement API (e.g. `https://api.revenium.ai`); the SDK appends the service path itself. Falls back to `REVENIUM_METERING_BASE_URL` when unset.                          |
+| Variable                            | Required            | Description                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                              |
+| ----------------------------------- | ------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| `REVENIUM_METERING_API_KEY`         | Yes                 | Revenium API key (starts with `hak_` or `rev_`). The `_METERING_` infix is load-bearing.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                 |
+| `REVENIUM_TEAM_ID`                  | Yes for enforcement | Hashed team ID, or `reveniumTeamId` passed to `Initialize(config)`. If neither is set, the engine starts dormant (warns once, skips cost control fetch) and all provider calls pass through.                                                                                                                                                                                                                                                                                                                                                                             |
+| `REVENIUM_ENFORCEMENT_BASE_URL`     | No                  | Host base for the enforcement API (e.g. `https://api.revenium.ai`); the SDK appends the service path itself. Falls back to `REVENIUM_METERING_BASE_URL` when unset.                                                                                                                                                                                                                                                                                                                                                                                                      |
+| `REVENIUM_CB_POLL_INTERVAL_SECONDS` | No                  | Seconds between cost control refreshes. Default 30, minimum 5 (1 to 4 uses 5 and logs a warning), maximum 3600 (a larger value uses 3600). `0`, empty or anything that is not whole digits uses the default. Read when polling starts. Cached cost controls apply for at most 300s after the last successful refresh, whatever the interval: above 125 a single failed refresh lets calls pass through until the next success, above 250 the ±20% jitter alone can, and above 375 the cost controls lapse before every refresh and apply for only 300s of each interval. |
 
 ### How it works
 
-`Initialize()` (from `@revenium/middleware/openai`) calls `startEnforcementPolling()`, which boots a background poller on `/profitstream/v2/api/ai/enforcement-rules/{teamId}` every 30s with ±20% jitter. Fetched cost controls are cached in memory; a `204 No Content` response caches an empty set. The first gated call after `Initialize()` waits for that first fetch to finish, for at most the 5s fetch timeout, so a breached `BLOCK` cost control applies from the first call; later calls do not wait, and the metered latency never includes this wait. Anthropic `messages.stream()` and `beta.messages.create()` return synchronously and cannot wait, so they are checked against whatever has loaded by then. Calling `Initialize()` or `Configure()` again refetches the cost controls, and the next gated call waits for that fetch. Without polling, the gate never waits. Code that calls `startEnforcementPolling()` and `enforcePreCallRules()` from the package root directly can `await waitForInitialRules()` before its first check for the same guarantee. Cached cost controls apply for at most 300s after the last successful fetch (`200` or `204`). A failed refresh leaves the cache untouched and logs a warning on every poll stating how many seconds ago the cost controls were refreshed and whether they are still blocking calls, no longer applied, or not loaded; a `4xx` warning also names the requested URL and status, and a `429` additionally backs polling off for the `Retry-After` window (capped at 60s). The poll timer is `unref`'d so it never prevents process exit.
+`Initialize()` (from `@revenium/middleware/openai`) calls `startEnforcementPolling()`, which boots a background poller on `/profitstream/v2/api/ai/enforcement-rules/{teamId}` every `REVENIUM_CB_POLL_INTERVAL_SECONDS` (30s by default) with ±20% jitter. Fetched cost controls are cached in memory; a `204 No Content` response caches an empty set. The first gated call after `Initialize()` waits for that first fetch to finish, for at most the 5s fetch timeout, so a breached `BLOCK` cost control applies from the first call; later calls do not wait, and the metered latency never includes this wait. Anthropic `messages.stream()` and `beta.messages.create()` return synchronously and cannot wait, so they are checked against whatever has loaded by then. Calling `Initialize()` or `Configure()` again refetches the cost controls, and the next gated call waits for that fetch. Without polling, the gate never waits. Code that calls `startEnforcementPolling()` and `enforcePreCallRules()` from the package root directly can `await waitForInitialRules()` before its first check for the same guarantee. Cached cost controls apply for at most 300s after the last successful fetch (`200` or `204`). A failed refresh leaves the cache untouched and logs a warning on every poll stating how many seconds ago the cost controls were refreshed and whether they are still blocking calls, no longer applied, or not loaded; a `4xx` warning also names the requested URL and status, and a `429` additionally backs polling off for the `Retry-After` window (capped at 60s), never shorter than the refresh interval. The poll timer is `unref`'d so it never prevents process exit.
 
 Before every gated call, the middleware builds enforcement criteria from the request — `subscriberId` and `subscriberEmail` from `metadata.subscriber` (or the flat `subscriberId` / `subscriberEmail` fields on Google and LiteLLM), `credential` from the subscriber credential's alias name (its secret value is used only when no name field was supplied at all; on Google, `subscriberCredentialName`, then `subscriberCredential`), `model` from request params, `agent` and `taskType` from metadata, `productName` and `organizationName` from metadata (each falling back to its deprecated `*Id` spelling the way the metered record does), `provider` from the detected provider — and calls `enforcePreCallRules(criteria)`. The evaluator resolves the caller to the subscriber id and the normalized email, then:
 

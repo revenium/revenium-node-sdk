@@ -148,6 +148,7 @@ export interface IVideoUpscaleRequest {
   model: string;
   referenceVideo: string;
   resolution?: string;
+  sourceDurationSeconds?: number;
   timeout?: number;
 }
 

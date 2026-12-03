@@ -1,4 +1,5 @@
 import OpenAI from "openai";
+import type { Stream } from "openai/core/streaming";
 import { randomUUID } from "crypto";
 import { Config, UsageMetadata } from "../_core/types/index.js";
 import { getLogger } from "../_core/config/manager.js";
@@ -15,6 +16,12 @@ import {
 import { runProviderCall } from "../_core/metering/metering-context.js";
 import { resolveConfig, runWithCallConfig } from "../_core/config/call-config.js";
 import { isCostLimitRefusal } from "../_core/resilience/error-handler.js";
+import { resolveCallMetadata } from "../_core/metadata/metadata-builder.js";
+import {
+  instrumentProviderStream,
+  isStreamRequest,
+  streamEndReason,
+} from "../_core/streaming/provider-stream.js";
 import {
   buildEnforcementCriteria,
   enforceCostControls,
@@ -37,10 +44,20 @@ interface PerplexityCompletionResponse {
   [key: string]: unknown;
 }
 
+interface MeteredChatStream {
+  stream: Stream<OpenAI.ChatCompletionChunk>;
+  meter: (source: AsyncIterable<OpenAI.ChatCompletionChunk>) => StreamingWrapper;
+}
+
 const MIDDLEWARE_SOURCE = "revenium-perplexity-node";
 const PROVIDER = "Perplexity";
 
 export type TrackUsageFn = typeof trackUsageAsync;
+
+type FailedCallTracking = Pick<
+  Parameters<TrackUsageFn>[0],
+  "requestId" | "model" | "usageMetadata" | "isStreamed" | "messages" | "enforcementScope"
+> & { startTime: number };
 
 const skipTracking: TrackUsageFn = () => undefined;
 
@@ -136,6 +153,20 @@ export function trackUsageAsync(trackingData: {
     });
 }
 
+function rethrowFailedCall(error: unknown, { startTime, ...call }: FailedCallTracking): never {
+  if (!isCostLimitRefusal(error)) {
+    trackUsageAsync({
+      ...call,
+      promptTokens: 0,
+      completionTokens: 0,
+      totalTokens: 0,
+      duration: Date.now() - startTime,
+      finishReason: "error",
+    });
+  }
+  throw error;
+}
+
 export class StreamingWrapper implements AsyncIterable<any> {
   private stream: AsyncIterable<any>;
   private model: string;
@@ -150,6 +181,7 @@ export class StreamingWrapper implements AsyncIterable<any> {
   private capturePrompts: boolean;
   private maxPromptSize: number;
   private enforcementScope?: EnforcementCriteria;
+  private abortSignal?: AbortSignal;
 
   constructor(
     stream: AsyncIterable<any>,
@@ -162,6 +194,7 @@ export class StreamingWrapper implements AsyncIterable<any> {
     trackFn: TrackUsageFn = trackUsageAsync,
     callConfig: Config | null = resolveConfig(),
     enforcementScope?: EnforcementCriteria,
+    abortSignal?: AbortSignal,
   ) {
     this.stream = stream;
     this.model = model;
@@ -173,6 +206,7 @@ export class StreamingWrapper implements AsyncIterable<any> {
     this.trackFn = trackFn;
     this.callConfig = callConfig;
     this.enforcementScope = enforcementScope;
+    this.abortSignal = abortSignal;
     this.capturePrompts = runWithCallConfig(callConfig, () => shouldCapturePrompts(metadata));
     this.maxPromptSize = runWithCallConfig(callConfig, getMaxPromptSize);
   }
@@ -233,7 +267,7 @@ export class StreamingWrapper implements AsyncIterable<any> {
         completionTokens: outputTokens,
         totalTokens,
         duration,
-        finishReason: lastFinishReason,
+        finishReason: streamEndReason(lastFinishReason, this.abortSignal),
         usageMetadata: this.metadata,
         isStreamed: true,
         timeToFirstToken,
@@ -276,7 +310,7 @@ export class StreamingWrapper implements AsyncIterable<any> {
           completionTokens: outputTokens,
           totalTokens,
           duration,
-          finishReason: "cancelled",
+          finishReason: lastFinishReason ?? "cancelled",
           usageMetadata: this.metadata,
           isStreamed: true,
           timeToFirstToken,
@@ -302,13 +336,18 @@ export class CompletionsInterface {
     params: OpenAI.Chat.ChatCompletionCreateParams,
     metadata?: UsageMetadata,
   ): Promise<any> {
-    return runWithCallConfig(this.config, () => this.meteredCreate(params, metadata));
+    return runWithCallConfig(this.config, () =>
+      isStreamRequest(params)
+        ? this.meteredProviderStream(params, metadata)
+        : this.meteredCreate(params, metadata),
+    );
   }
 
   private async meteredCreate(
     params: OpenAI.Chat.ChatCompletionCreateParams,
-    metadata?: UsageMetadata,
+    callMetadata?: UsageMetadata,
   ): Promise<any> {
+    const { metadata, cleanParams } = resolveCallMetadata(params, callMetadata);
     const enforcementScope = buildEnforcementCriteria(metadata, params.model, PROVIDER);
     await enforceCostControls(enforcementScope);
     const startTime = Date.now();
@@ -318,7 +357,7 @@ export class CompletionsInterface {
       const { result: response, meteredElsewhere } = await runProviderCall(
         MIDDLEWARE_SOURCE,
         metadata,
-        () => this.client.chat.completions.create(params),
+        () => this.client.chat.completions.create(cleanParams),
       );
 
       if (meteredElsewhere) return response;
@@ -352,24 +391,16 @@ export class CompletionsInterface {
       }
 
       return response;
-    } catch (error: any) {
-      if (isCostLimitRefusal(error)) throw error;
-
-      trackUsageAsync({
+    } catch (error) {
+      return rethrowFailedCall(error, {
         requestId: transactionId,
         model: params.model,
-        promptTokens: 0,
-        completionTokens: 0,
-        totalTokens: 0,
-        duration: Date.now() - startTime,
-        finishReason: "error",
+        startTime,
         usageMetadata: metadata,
         isStreamed: false,
         messages: params.messages,
         enforcementScope,
       });
-
-      throw error;
     }
   }
 
@@ -377,13 +408,30 @@ export class CompletionsInterface {
     params: OpenAI.Chat.ChatCompletionCreateParams,
     metadata?: UsageMetadata,
   ): Promise<StreamingWrapper> {
-    return runWithCallConfig(this.config, () => this.meteredCreateStreaming(params, metadata));
+    return runWithCallConfig(this.config, () => this.meteredStreamingWrapper(params, metadata));
   }
 
-  private async meteredCreateStreaming(
+  private async meteredProviderStream(
     params: OpenAI.Chat.ChatCompletionCreateParams,
-    metadata?: UsageMetadata,
+    callMetadata?: UsageMetadata,
+  ): Promise<Stream<OpenAI.ChatCompletionChunk>> {
+    const { stream, meter } = await this.openStreamForCall(params, callMetadata);
+    return instrumentProviderStream(stream, meter);
+  }
+
+  private async meteredStreamingWrapper(
+    params: OpenAI.Chat.ChatCompletionCreateParams,
+    callMetadata?: UsageMetadata,
   ): Promise<StreamingWrapper> {
+    const { stream, meter } = await this.openStreamForCall(params, callMetadata);
+    return meter(stream);
+  }
+
+  private async openStreamForCall(
+    params: OpenAI.Chat.ChatCompletionCreateParams,
+    callMetadata?: UsageMetadata,
+  ): Promise<MeteredChatStream> {
+    const { metadata, cleanParams } = resolveCallMetadata(params, callMetadata);
     const enforcementScope = buildEnforcementCriteria(metadata, params.model, PROVIDER);
     await enforceCostControls(enforcementScope);
     const startTime = Date.now();
@@ -395,41 +443,37 @@ export class CompletionsInterface {
         metadata,
         () =>
           this.client.chat.completions.create({
-            ...params,
+            ...cleanParams,
             stream: true,
           }),
       );
 
-      return new StreamingWrapper(
-        stream as AsyncIterable<unknown>,
-        params.model,
-        startTime,
-        transactionId,
-        metadata,
-        params.response_format,
-        params.messages,
-        meteredElsewhere ? skipTracking : trackUsageAsync,
-        this.config,
-        enforcementScope,
-      );
-    } catch (error: any) {
-      if (isCostLimitRefusal(error)) throw error;
+      const meter = (source: AsyncIterable<OpenAI.ChatCompletionChunk>) =>
+        new StreamingWrapper(
+          source,
+          params.model,
+          startTime,
+          transactionId,
+          metadata,
+          params.response_format,
+          params.messages,
+          meteredElsewhere ? skipTracking : trackUsageAsync,
+          this.config,
+          enforcementScope,
+          stream.controller?.signal,
+        );
 
-      trackUsageAsync({
+      return { stream, meter };
+    } catch (error) {
+      return rethrowFailedCall(error, {
         requestId: transactionId,
         model: params.model,
-        promptTokens: 0,
-        completionTokens: 0,
-        totalTokens: 0,
-        duration: Date.now() - startTime,
-        finishReason: "error",
+        startTime,
         usageMetadata: metadata,
         isStreamed: true,
         messages: params.messages,
         enforcementScope,
       });
-
-      throw error;
     }
   }
 }

@@ -21,7 +21,7 @@ export type {
   ToolCallReport,
 } from "../_core/types/tool-metering.js";
 
-export { patchAnthropic, unpatchAnthropic, isAnthropicPatched } from "./wrapper.js";
+export { patchAnthropic, unpatchAnthropic, isAnthropicPatched, anthropicReady } from "./wrapper.js";
 
 export { trackUsageAsync, extractUsageFromResponse, extractUsageFromStream } from "./middleware.js";
 

@@ -45,6 +45,7 @@ import {
   buildGoogleEnforcementCriteria,
   GOOGLE_PROVIDER,
 } from "../utils.js";
+import { resolveUpscaleDurationSeconds } from "./video-duration.js";
 
 const MIDDLEWARE_SOURCE = "revenium-google-node";
 
@@ -827,7 +828,11 @@ export class VertexAIService {
         operationLabel: "Video upscale",
       });
 
+      const videoDurationSeconds = operation.ok
+        ? resolveUpscaleDurationSeconds(request)
+        : undefined;
       const videoExtra = {
+        videoDurationSeconds,
         resolution: request.resolution,
         region: this.location,
         asyncJobId: operation.operationName,
@@ -863,6 +868,7 @@ export class VertexAIService {
         model: request.model,
         operationSubtype: "upscale",
         metadata: {
+          duration: videoDurationSeconds,
           resolution: request.resolution,
           region: this.location,
           asyncJobId: operation.operationName,

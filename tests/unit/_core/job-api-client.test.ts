@@ -1,6 +1,7 @@
 import { createReveniumConfig, createMockFetch } from "../../helpers/fixtures";
 import { ENV_VARS } from "../../../src/_core/constants";
 import type {
+  JobAgent,
   JobOutcome,
   JobOutcomeAmendment,
   JobOutcomeRevisionEntry,
@@ -34,6 +35,12 @@ const mockJobResource: JobResource = {
   outcomeType: "CONVERTED",
   outcomeValue: 99.5,
   outcomeCurrency: "USD",
+};
+
+const mockAgent: JobAgent = {
+  id: "JMwX9g4",
+  displayName: "Support Triage",
+  telemetryKey: "support_triage_agent",
 };
 
 const validOutcome: JobOutcome = {
@@ -141,6 +148,18 @@ describe("reportJobOutcome", () => {
     expect(options.headers["x-api-key"]).toBe("hak_tenant_abc123xyz");
     expect(JSON.parse(options.body)).toEqual(validOutcome);
     expect(result).toEqual(mockJobResource);
+  });
+
+  it("returns the agent that created the reported job", async () => {
+    setConfig(createReveniumConfig({ reveniumTeamId: "team-1" }));
+    const jobWithAgent: JobResource = { ...mockJobResource, agent: mockAgent };
+    global.fetch = createMockFetch({
+      json: () => Promise.resolve(jobWithAgent),
+    });
+
+    const result = await reportJobOutcome("job-123", validOutcome);
+
+    expect(result.agent).toEqual(mockAgent);
   });
 
   it("strips /meter/v2 from base URL", async () => {
@@ -375,6 +394,21 @@ describe("listJobs", () => {
     expect(result.page.totalElements).toBe(1);
   });
 
+  it("returns the agent of each listed job", async () => {
+    setConfig(createReveniumConfig({ reveniumTeamId: "team-1" }));
+    const hateoasResponse = {
+      _embedded: { jobResourceList: [{ ...mockJobResource, agent: mockAgent }] },
+      page: { size: 20, totalElements: 1, totalPages: 1, number: 0 },
+    };
+    global.fetch = createMockFetch({
+      json: () => Promise.resolve(hateoasResponse),
+    });
+
+    const result = await listJobs();
+
+    expect(result.content[0].agent?.telemetryKey).toBe("support_triage_agent");
+  });
+
   it("returns empty content when response has no items", async () => {
     setConfig(createReveniumConfig({ reveniumTeamId: "team-1" }));
     const emptyResponse = {
@@ -420,6 +454,30 @@ describe("getJob", () => {
     expect(url).toContain("/profitstream/v2/api/jobs/job-123");
     expect(url).toContain("teamId=team-1");
     expect(options.method).toBe("GET");
+  });
+
+  it("returns the agent that created the job", async () => {
+    setConfig(createReveniumConfig({ reveniumTeamId: "team-1" }));
+    const jobWithAgent: JobResource = { ...mockJobResource, agent: mockAgent };
+    global.fetch = createMockFetch({
+      json: () => Promise.resolve(jobWithAgent),
+    });
+
+    const result = await getJob("job-123");
+
+    expect(result.agent?.telemetryKey).toBe("support_triage_agent");
+  });
+
+  it("returns a null agent for a job with no recorded agent", async () => {
+    setConfig(createReveniumConfig({ reveniumTeamId: "team-1" }));
+    const jobWithoutAgent: JobResource = { ...mockJobResource, source: "API", agent: null };
+    global.fetch = createMockFetch({
+      json: () => Promise.resolve(jobWithoutAgent),
+    });
+
+    const result = await getJob("job-123");
+
+    expect(result.agent).toBeNull();
   });
 
   it("throws when teamId is missing", async () => {
@@ -654,6 +712,18 @@ describe("amendJobOutcome", () => {
     expect(options.method).toBe("PATCH");
     expect(JSON.parse(options.body)).toEqual(validAmendment);
     expect(result).toEqual(updatedJob);
+  });
+
+  it("returns the agent that created the amended job", async () => {
+    setConfig(createReveniumConfig({ reveniumTeamId: "team-1" }));
+    const amendedJob: JobResource = { ...mockJobResource, agent: mockAgent, outcomeUpdateCount: 1 };
+    global.fetch = createMockFetch({
+      json: () => Promise.resolve(amendedJob),
+    });
+
+    const result = await amendJobOutcome("job-123", validAmendment);
+
+    expect(result.agent).toEqual(mockAgent);
   });
 
   it("throws before HTTP call when reason is blank", async () => {

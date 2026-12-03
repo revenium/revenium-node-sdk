@@ -6,6 +6,7 @@ import type { ImagePayloadExtra } from "../_core/metering/payload-builder.js";
 import type { EnforcementCriteria } from "../_core/enforcement/evaluator.js";
 import type { ProviderInfo } from "./provider-detection.js";
 import { ERROR_STOP_REASON } from "../_core/stop-reason-mapper.js";
+import { instrumentProviderStream } from "../_core/streaming/provider-stream.js";
 
 type ImageStreamEvent = OpenAI.ImageGenStreamEvent | OpenAI.ImageEditStreamEvent;
 
@@ -30,10 +31,6 @@ const PARTIAL_EVENT_TYPES = new Set(["image_generation.partial_image", "image_ed
 
 const UNREPORTED_TOKENS = { input: null, output: null, total: null } as const;
 
-export function isImageStreamRequest(params: { stream?: boolean | null }): boolean {
-  return params.stream === true;
-}
-
 export function isAsyncIterable(value: unknown): value is AsyncIterable<ImageStreamEvent> {
   return (
     typeof value === "object" &&
@@ -53,11 +50,9 @@ export function instrumentImageStream(
   enforcementScope: EnforcementCriteria,
   track: ImageStreamTracker,
 ): AsyncIterable<ImageStreamEvent> {
-  const providerStream = stream as { iterator?: () => AsyncIterator<ImageStreamEvent> };
-
-  if (typeof providerStream.iterator !== "function") {
-    return meterImageStream(
-      stream,
+  return instrumentProviderStream(stream, (source) =>
+    meterImageStream(
+      source,
       operationSubtype,
       request,
       startTime,
@@ -66,28 +61,8 @@ export function instrumentImageStream(
       metadata,
       enforcementScope,
       track,
-    );
-  }
-
-  const originalIterator = providerStream.iterator.bind(providerStream);
-  let instrumented = false;
-  providerStream.iterator = () => {
-    if (instrumented) return originalIterator();
-    instrumented = true;
-    return meterImageStream(
-      { [Symbol.asyncIterator]: originalIterator },
-      operationSubtype,
-      request,
-      startTime,
-      config,
-      providerInfo,
-      metadata,
-      enforcementScope,
-      track,
-    );
-  };
-
-  return stream;
+    ),
+  );
 }
 
 async function* meterImageStream(

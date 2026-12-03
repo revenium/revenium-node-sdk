@@ -26,11 +26,13 @@ import {
 import { unevaluableFilters, type EnforcementFilter } from "./filters.js";
 import { normalizeIdentityKey } from "./identity.js";
 import { clearMeteringBlocks, liftBlocksNotReportedBy } from "./metering-blocks.js";
+import { resolvePollIntervalMs } from "./poll-interval.js";
 
 let pollTimer: ReturnType<typeof setTimeout> | null = null;
 let polling = false;
 let warnedMissingTeamId = false;
 let backoffDelayMs: number | null = null;
+let pollIntervalMs: number = ENFORCEMENT_CONFIG.DEFAULT_POLL_INTERVAL;
 let reportedUnevaluableFilters: ReadonlySet<string> = new Set();
 let initialLoad: Promise<void> = Promise.resolve();
 
@@ -240,6 +242,7 @@ export function startEnforcementPolling(): void {
   }
 
   polling = true;
+  pollIntervalMs = resolvePollIntervalMs(process.env[ENV_VARS.ENFORCEMENT_POLL_INTERVAL], logger);
 
   initialLoad.finally(() => {
     if (polling) {
@@ -248,7 +251,7 @@ export function startEnforcementPolling(): void {
   });
 
   logger.debug("Enforcement polling started", {
-    intervalMs: ENFORCEMENT_CONFIG.POLL_INTERVAL,
+    intervalMs: pollIntervalMs,
   });
 }
 
@@ -278,9 +281,8 @@ export function waitForInitialRules(): Promise<void> {
 }
 
 function scheduleNextPoll(): void {
-  // Add +-20% jitter to avoid thundering herd
-  const jitter = ENFORCEMENT_CONFIG.POLL_INTERVAL * 0.2 * (Math.random() * 2 - 1);
-  const delay = backoffDelayMs ?? ENFORCEMENT_CONFIG.POLL_INTERVAL + jitter;
+  const jitter = pollIntervalMs * ENFORCEMENT_CONFIG.POLL_JITTER_RATIO * (Math.random() * 2 - 1);
+  const delay = backoffDelayMs ?? pollIntervalMs + jitter;
   backoffDelayMs = null;
 
   pollTimer = setTimeout(() => {
@@ -353,7 +355,7 @@ function applyBackoff(retryAfterSeconds: number | undefined): void {
     retryAfterSeconds ?? RETRY_CONFIG.MAX_RETRY_AFTER_SECONDS,
     RETRY_CONFIG.MAX_RETRY_AFTER_SECONDS,
   );
-  backoffDelayMs = Math.max(cappedSeconds * 1000, ENFORCEMENT_CONFIG.POLL_INTERVAL);
+  backoffDelayMs = Math.max(cappedSeconds * 1000, pollIntervalMs);
 }
 
 async function fetchRules(): Promise<void> {

@@ -19,6 +19,10 @@ jobs:
             provider-pins: openai@6
           - node-version: 22
             provider-pins: ""
+          - node-version: 22
+            provider-pins: "@anthropic-ai/sdk@latest"
+          - node-version: 22
+            provider-pins: "@anthropic-ai/sdk@latest @anthropic-ai/bedrock-sdk@latest @anthropic-ai/vertex-sdk@latest"
 
     steps:
       - uses: actions/checkout@v4
@@ -31,11 +35,16 @@ jobs:
 
       - run: npm ci
 
-      - name: Install the provider majors supported on this Node version
+      - name: Install the provider versions this leg tests
         if: matrix.provider-pins != ''
         env:
           PROVIDER_PINS: ${{ matrix.provider-pins }}
         run: npm install --no-save --ignore-scripts $PROVIDER_PINS
+
+      - name: Print the resolved Anthropic SDK versions
+        run: |
+          node -p "require('./node_modules/@anthropic-ai/sdk/package.json').version"
+          npm ls @anthropic-ai/sdk --all || true
 
       - run: npm run lint
 

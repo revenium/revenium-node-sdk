@@ -4,13 +4,14 @@ import { randomUUID } from "crypto";
 import { getLogger, getConfig } from "../_core/config/manager.js";
 import { Config, PricingTier, ReveniumConfig, UsageMetadata } from "../_core/types/index.js";
 import { runWithCallConfig } from "../_core/config/call-config.js";
-import { shouldCapturePrompts } from "../_core/prompt/extraction.js";
+import { sanitizeCredentials, shouldCapturePrompts } from "../_core/prompt/extraction.js";
 import {
   buildEnforcementCriteria,
   enforcePreCallRules,
   type EnforcementCriteria,
 } from "../_core/enforcement/evaluator.js";
 import { waitForInitialRules } from "../_core/enforcement/engine.js";
+import { getErrorMessage } from "../_core/resilience/error-handler.js";
 import {
   trackUsageAsync,
   extractUsageFromResponse,
@@ -25,16 +26,26 @@ import { instrumentBatchResults } from "./batch-results.js";
 
 type AnthropicConfigExtras = Config & { anthropicApiKey?: string };
 
-interface PatchingContext {
-  originalMethods: Record<string, any>;
-  messagesPrototype?: any;
-  betaMessagesPrototype?: any;
-  batchesPrototype?: any;
-  betaBatchesPrototype?: any;
-  isPatched: boolean;
+type OriginalMethods = Record<string, any>;
+
+type PatchedMethod = (this: any, originals: OriginalMethods, ...args: any[]) => any;
+
+interface PatchedPrototype {
+  prototype: any;
+  originals: OriginalMethods;
 }
 
-type BatchResultsKey = "batchResults" | "betaBatchResults";
+interface PatchingContext {
+  patchedPrototypes: PatchedPrototype[];
+  isPatched: boolean;
+  ready: Promise<void>;
+}
+
+interface CloudClientProbe {
+  packageName: string;
+  exportName: string;
+  offlineOptions: Record<string, unknown>;
+}
 
 interface BatchRead {
   endedAt: Date;
@@ -57,8 +68,9 @@ interface AnthropicCallContext {
 }
 
 const patchingContext: PatchingContext = {
-  originalMethods: {},
+  patchedPrototypes: [],
   isPatched: false,
+  ready: Promise.resolve(),
 };
 
 function resolveAnthropicApiKey(): string | undefined {
@@ -106,29 +118,154 @@ function getBetaMessagesPrototype(): any {
   }
 }
 
+function isPrototypePatched(prototype: any): boolean {
+  return patchingContext.patchedPrototypes.some((patched) => patched.prototype === prototype);
+}
+
+function patchPrototype(prototype: any, methods: Record<string, PatchedMethod>): void {
+  if (isPrototypePatched(prototype)) return;
+
+  const originals: OriginalMethods = {};
+  for (const [name, patchedMethod] of Object.entries(methods)) {
+    if (typeof prototype[name] !== "function") continue;
+
+    originals[name] = prototype[name];
+    prototype[name] = function (this: any, ...args: any[]): any {
+      return patchedMethod.call(this, originals, ...args);
+    };
+  }
+
+  patchingContext.patchedPrototypes.push({ prototype, originals });
+}
+
+function patchMessagesPrototype(messagesPrototype: any): void {
+  if (!messagesPrototype.create) {
+    throw new Error("Unable to find original create method");
+  }
+
+  patchPrototype(messagesPrototype, { create: patchedCreateMethod, stream: patchedStreamMethod });
+}
+
+function patchBetaMessagesPrototype(betaMessagesPrototype: any): boolean {
+  if (!betaMessagesPrototype?.create) return false;
+
+  patchPrototype(betaMessagesPrototype, { create: patchedBetaCreateMethod });
+  return true;
+}
+
 function getBatchesPrototype(messagesPrototype: any): any {
   return messagesPrototype?.constructor?.Batches?.prototype;
 }
 
-function patchBatchResults(prototype: any, originalKey: BatchResultsKey): any {
-  if (typeof prototype?.results !== "function") {
+function patchBatchesPrototype(batchesPrototype: any, surface: string): void {
+  if (typeof batchesPrototype?.results !== "function") {
     getLogger().debug("Anthropic batch results surface unavailable, skipping batch metering", {
-      surface: originalKey,
+      surface,
     });
-    return undefined;
+    return;
   }
 
-  patchingContext.originalMethods[originalKey] = prototype.results;
-  prototype.results = function (
-    this: any,
-    messageBatchID: string,
-    params?: any,
-    options?: any,
-  ): Promise<any> {
-    return patchedBatchResultsMethod.call(this, originalKey, messageBatchID, params, options);
-  };
+  patchPrototype(batchesPrototype, { results: patchedBatchResultsMethod });
+}
 
-  return prototype;
+const PROBE_CREDENTIAL = "revenium-prototype-probe";
+
+const OFFLINE_GOOGLE_AUTH = {
+  getClient: async () => ({ getRequestHeaders: async () => ({}) }),
+};
+
+const CLOUD_CLIENTS: CloudClientProbe[] = [
+  {
+    packageName: "@anthropic-ai/bedrock-sdk",
+    exportName: "AnthropicBedrock",
+    offlineOptions: {
+      awsRegion: "us-east-1",
+      apiKey: PROBE_CREDENTIAL,
+      maxRetries: 0,
+    },
+  },
+  {
+    packageName: "@anthropic-ai/vertex-sdk",
+    exportName: "AnthropicVertex",
+    offlineOptions: {
+      region: "us-east5",
+      projectId: PROBE_CREDENTIAL,
+      googleAuth: OFFLINE_GOOGLE_AUTH,
+      maxRetries: 0,
+    },
+  },
+  {
+    packageName: "@anthropic-ai/foundry-sdk",
+    exportName: "AnthropicFoundry",
+    offlineOptions: {
+      baseURL: "https://revenium-probe.services.ai.azure.com/anthropic/",
+      resource: null,
+      apiKey: PROBE_CREDENTIAL,
+      maxRetries: 0,
+    },
+  },
+];
+
+function isPackageNotInstalled(error: any, packageName: string): boolean {
+  const notFound = error?.code === "MODULE_NOT_FOUND" || error?.code === "ERR_MODULE_NOT_FOUND";
+  return notFound && getErrorMessage(error).includes(`'${packageName}'`);
+}
+
+function warnUnmeteredCloudClient(packageName: string, reason: string): void {
+  getLogger().warn(
+    "Anthropic cloud client package is installed but its clients could not be patched, so " +
+      "their calls are not metered when they use their own copy of @anthropic-ai/sdk",
+    { packageName, reason: sanitizeCredentials(reason) },
+  );
+}
+
+function patchCloudClientPrototypes(
+  cloudModule: any,
+  { packageName, exportName, offlineOptions }: CloudClientProbe,
+): void {
+  const CloudClient = cloudModule?.[exportName] ?? cloudModule?.default?.[exportName];
+  if (typeof CloudClient !== "function") {
+    warnUnmeteredCloudClient(packageName, `it has no ${exportName} export`);
+    return;
+  }
+
+  const client = new CloudClient(offlineOptions);
+  if (!client.messages) {
+    warnUnmeteredCloudClient(packageName, `${exportName} has no messages resource`);
+    return;
+  }
+  patchMessagesPrototype(Object.getPrototypeOf(client.messages));
+  if (client.beta?.messages) {
+    patchBetaMessagesPrototype(Object.getPrototypeOf(client.beta.messages));
+  }
+}
+
+async function patchCloudClient(probe: CloudClientProbe): Promise<void> {
+  const { packageName } = probe;
+
+  try {
+    const cloudModule =
+      typeof require === "function" ? require(packageName) : await import(packageName);
+    if (!patchingContext.isPatched) return;
+
+    patchCloudClientPrototypes(cloudModule, probe);
+  } catch (error) {
+    if (isPackageNotInstalled(error, packageName)) {
+      getLogger().debug("Anthropic cloud client package is not installed, nothing to patch", {
+        packageName,
+      });
+      return;
+    }
+    warnUnmeteredCloudClient(packageName, getErrorMessage(error));
+  }
+}
+
+async function patchCloudClients(): Promise<void> {
+  await Promise.all(CLOUD_CLIENTS.map(patchCloudClient));
+}
+
+export function anthropicReady(): Promise<void> {
+  return patchingContext.ready;
 }
 
 export function patchAnthropic(): void {
@@ -142,47 +279,18 @@ export function patchAnthropic(): void {
   const messagesPrototype = getMessagesPrototype();
   if (!messagesPrototype) throw new Error("Unable to access Anthropic Messages prototype");
 
-  patchingContext.originalMethods.create = messagesPrototype.create;
-  patchingContext.originalMethods.stream = messagesPrototype.stream;
-
-  if (!patchingContext.originalMethods.create) {
-    throw new Error("Unable to find original create method");
-  }
-
-  messagesPrototype.create = function (this: any, params: any, options?: any): Promise<any> {
-    return patchedCreateMethod.call(this, params, options);
-  };
-
-  if (patchingContext.originalMethods.stream) {
-    messagesPrototype.stream = function (this: any, params: any, options?: any): any {
-      return patchedStreamMethod.call(this, params, options);
-    };
-  }
-
-  patchingContext.messagesPrototype = messagesPrototype;
+  patchMessagesPrototype(messagesPrototype);
 
   const betaMessagesPrototype = getBetaMessagesPrototype();
-
-  if (betaMessagesPrototype?.create) {
-    patchingContext.betaMessagesPrototype = betaMessagesPrototype;
-    patchingContext.originalMethods.betaCreate = betaMessagesPrototype.create;
-    betaMessagesPrototype.create = function (this: any, params: any, options?: any): any {
-      return patchedBetaCreateMethod.call(this, params, options);
-    };
-  } else {
+  if (!patchBetaMessagesPrototype(betaMessagesPrototype)) {
     logger.debug("Anthropic beta messages surface unavailable, metering regular messages only");
   }
 
-  patchingContext.batchesPrototype = patchBatchResults(
-    getBatchesPrototype(messagesPrototype),
-    "batchResults",
-  );
-  patchingContext.betaBatchesPrototype = patchBatchResults(
-    getBatchesPrototype(betaMessagesPrototype),
-    "betaBatchResults",
-  );
+  patchBatchesPrototype(getBatchesPrototype(messagesPrototype), "batchResults");
+  patchBatchesPrototype(getBatchesPrototype(betaMessagesPrototype), "betaBatchResults");
 
   patchingContext.isPatched = true;
+  patchingContext.ready = patchCloudClients();
   logger.info("Anthropic SDK patched successfully");
 }
 
@@ -191,40 +299,13 @@ export function unpatchAnthropic(): void {
 
   if (!patchingContext.isPatched) return;
 
-  const {
-    messagesPrototype,
-    betaMessagesPrototype,
-    batchesPrototype,
-    betaBatchesPrototype,
-    originalMethods,
-  } = patchingContext;
-
-  if (messagesPrototype && originalMethods.create) {
-    messagesPrototype.create = originalMethods.create;
-  }
-
-  if (messagesPrototype && originalMethods.stream) {
-    messagesPrototype.stream = originalMethods.stream;
-  }
-
-  if (betaMessagesPrototype && originalMethods.betaCreate) {
-    betaMessagesPrototype.create = originalMethods.betaCreate;
-  }
-
-  if (batchesPrototype && originalMethods.batchResults) {
-    batchesPrototype.results = originalMethods.batchResults;
-  }
-
-  if (betaBatchesPrototype && originalMethods.betaBatchResults) {
-    betaBatchesPrototype.results = originalMethods.betaBatchResults;
+  for (const { prototype, originals } of patchingContext.patchedPrototypes) {
+    Object.assign(prototype, originals);
   }
 
   patchingContext.isPatched = false;
-  patchingContext.originalMethods = {};
-  patchingContext.messagesPrototype = undefined;
-  patchingContext.betaMessagesPrototype = undefined;
-  patchingContext.batchesPrototype = undefined;
-  patchingContext.betaBatchesPrototype = undefined;
+  patchingContext.patchedPrototypes = [];
+  patchingContext.ready = Promise.resolve();
   logger.info("Anthropic SDK unpatched successfully");
 }
 
@@ -419,7 +500,11 @@ function createStreamRecorder(context: AnthropicCallContext): StreamRecorder {
 }
 
 function isAbortError(error: any): boolean {
-  return error instanceof APIUserAbortError || error?.name === "AbortError";
+  return (
+    error instanceof APIUserAbortError ||
+    error?.name === "AbortError" ||
+    error?.constructor?.name === "APIUserAbortError"
+  );
 }
 
 function wasStreamAborted(stream: any): boolean {
@@ -443,10 +528,12 @@ async function* createTrackingStream(stream: any, context: AnthropicCallContext)
   }
 }
 
-async function patchedCreateMethod(this: any, params: any, options?: any): Promise<any> {
-  const originalCreate = patchingContext.originalMethods.create;
-  if (!originalCreate) throw new Error("Original create method not available");
-
+async function patchedCreateMethod(
+  this: any,
+  originals: OriginalMethods,
+  params: any,
+  options?: any,
+): Promise<any> {
   await waitForInitialRules();
   const context = createCallContext(this, params);
   enforcePreCallRules(context.enforcementScope);
@@ -454,7 +541,7 @@ async function patchedCreateMethod(this: any, params: any, options?: any): Promi
 
   let response: any;
   try {
-    response = await originalCreate.call(this, cleanParams, options);
+    response = await originals.create.call(this, cleanParams, options);
   } catch (error) {
     meterUnstartedRequest(context, !!params.stream, error);
     throw error;
@@ -586,6 +673,13 @@ function instrumentBetaPromise(apiPromise: any, metering: BetaMetering): any {
               }),
               rethrowMetered,
             );
+        case "_responseProps":
+          if (typeof target._responseProps !== "function") return forwardMember(property);
+          return () =>
+            target._responseProps().then((props: any) => {
+              if (props?.response) metering.meterRawResponse(props.response);
+              return props;
+            }, rethrowMetered);
         case "_thenUnwrap":
           return (transform: any) => {
             const unwrapped = target._thenUnwrap((value: any, props: any) =>
@@ -603,23 +697,25 @@ function instrumentBetaPromise(apiPromise: any, metering: BetaMetering): any {
   return proxy;
 }
 
-function patchedBetaCreateMethod(this: any, params: any, options?: any): any {
-  const originalBetaCreate = patchingContext.originalMethods.betaCreate;
-  if (!originalBetaCreate) throw new Error("Original beta create method not available");
-
+function patchedBetaCreateMethod(
+  this: any,
+  originals: OriginalMethods,
+  params: any,
+  options?: any,
+): any {
   const context = createCallContext(this, params);
   enforcePreCallRules(context.enforcementScope);
   const { usageMetadata: _, ...cleanParams } = params;
 
   return instrumentBetaPromise(
-    originalBetaCreate.call(this, cleanParams, options),
+    originals.create.call(this, cleanParams, options),
     createBetaMetering(context, !!params.stream),
   );
 }
 
 async function patchedBatchResultsMethod(
   this: any,
-  originalKey: BatchResultsKey,
+  originals: OriginalMethods,
   messageBatchID: string,
   params?: any,
   options?: any,
@@ -628,12 +724,7 @@ async function patchedBatchResultsMethod(
   const config = getConfig();
   const batch = await this.retrieve(messageBatchID, cleanParams, options);
   const read: BatchRead = { endedAt: new Date(batch.ended_at), usageMetadata, config };
-  const decoder = await patchingContext.originalMethods[originalKey].call(
-    this,
-    messageBatchID,
-    cleanParams,
-    options,
-  );
+  const decoder = await originals.results.call(this, messageBatchID, cleanParams, options);
 
   return instrumentBatchResults(decoder, (message) =>
     trackMessage(message, createBatchEntryContext(this, message, read)),
@@ -658,18 +749,20 @@ function meterStreamHelper(stream: any, context: AnthropicCallContext): void {
   });
 }
 
-function patchedStreamMethod(this: any, params: any, options?: any): any {
-  const originalStream = patchingContext.originalMethods.stream;
-  if (!originalStream) throw new Error("Original stream method not available");
-
+function patchedStreamMethod(
+  this: any,
+  originals: OriginalMethods,
+  params: any,
+  options?: any,
+): any {
   const context = createCallContext(this, params);
   enforcePreCallRules(context.enforcementScope);
   const { usageMetadata: _, ...cleanParams } = params;
 
   const unpatchedResource = Object.create(this, {
-    create: { value: patchingContext.originalMethods.create },
+    create: { value: originals.create },
   });
-  const stream = originalStream.call(unpatchedResource, cleanParams, options);
+  const stream = originals.stream.call(unpatchedResource, cleanParams, options);
 
   meterStreamHelper(stream, context);
 

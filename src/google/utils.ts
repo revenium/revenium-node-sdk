@@ -297,7 +297,7 @@ export function mergeStreamedGoogleResponse(previous: any, chunk: any): any {
   });
 }
 
-function toPositiveCount(value: unknown): number | undefined {
+export function toPositiveCount(value: unknown): number | undefined {
   return typeof value === "number" && Number.isFinite(value) && value > 0 ? value : undefined;
 }
 
