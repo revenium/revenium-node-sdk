@@ -1,3 +1,4 @@
+import { getLogger } from "../_core/config/manager.js";
 import { shouldCapturePrompts, getMaxPromptSize } from "../_core/prompt/extraction.js";
 import { extractUsageTokens, mergeReportedUsage, resolveMeteredModel } from "./usage.js";
 import type {
@@ -7,6 +8,37 @@ import type {
   TokenUsage,
 } from "./types.js";
 import { trackUsageAsync } from "./tracking.js";
+
+const SSE_DATA_PREFIX = "data: ";
+
+let warnedStreamWithoutUsage = false;
+
+function warnStreamWithoutUsage(): void {
+  if (warnedStreamWithoutUsage) return;
+  warnedStreamWithoutUsage = true;
+  getLogger().warn(
+    "LiteLLM proxy finished a streamed chat without reporting token usage, so no metering record was sent. Check that the proxy and its provider support stream_options.include_usage.",
+  );
+}
+
+export function resetStreamUsageWarning(): void {
+  warnedStreamWithoutUsage = false;
+}
+
+export function parseSSEDataLine(line: string): unknown {
+  const trimmed = line.trim();
+  if (!trimmed.startsWith(SSE_DATA_PREFIX)) return undefined;
+
+  const data = trimmed.slice(SSE_DATA_PREFIX.length);
+  if (data === "[DONE]") return undefined;
+
+  try {
+    return JSON.parse(data);
+  } catch {
+    getLogger().debug("Skipping unparseable LiteLLM SSE data", { length: data.length });
+    return undefined;
+  }
+}
 
 export class StreamingResponseParser {
   private requestId: string;
@@ -47,6 +79,17 @@ export class StreamingResponseParser {
   }
 
   async parseStream(body: ReadableStream<Uint8Array>): Promise<void> {
+    try {
+      await this.readStream(body);
+    } catch (error) {
+      this.finishReason = "error";
+      this.trackStreamUsage();
+      throw error;
+    }
+    this.finalizeTracking();
+  }
+
+  private async readStream(body: ReadableStream<Uint8Array>): Promise<void> {
     const reader = body.getReader();
     const decoder = new TextDecoder();
     let buffer = "";
@@ -61,33 +104,15 @@ export class StreamingResponseParser {
         buffer = lines.pop() || "";
 
         for (const line of lines) {
-          this.processSSELine(line);
+          this.processStreamChunk(parseSSEDataLine(line));
         }
       }
 
       if (buffer.trim()) {
-        this.processSSELine(buffer);
+        this.processStreamChunk(parseSSEDataLine(buffer));
       }
     } finally {
       reader.releaseLock();
-      this.finalizeTracking();
-    }
-  }
-
-  private processSSELine(line: string): void {
-    const trimmed = line.trim();
-    if (!trimmed || trimmed.startsWith(":")) return;
-
-    if (trimmed.startsWith("data: ")) {
-      const data = trimmed.slice(6);
-      if (data === "[DONE]") return;
-
-      try {
-        const chunk = JSON.parse(data);
-        this.processStreamChunk(chunk);
-      } catch {
-        // skip unparseable chunks
-      }
     }
   }
 
@@ -151,6 +176,19 @@ export class StreamingResponseParser {
   }
 
   private finalizeTracking(): void {
+    if (this.reportedUsage === undefined) {
+      getLogger().debug("LiteLLM streamed chat ended without token usage", {
+        requestId: this.requestId,
+        model: this.model,
+      });
+      warnStreamWithoutUsage();
+      return;
+    }
+
+    this.trackStreamUsage();
+  }
+
+  private trackStreamUsage(): void {
     const usage = extractUsageTokens(
       this.reportedUsage,
       resolveMeteredModel(this.model, this.responseModel),

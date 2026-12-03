@@ -19,6 +19,7 @@ describe("detectAnthropicProvider", () => {
     "https://bedrock-runtime-fips.us-gov-west-1.amazonaws.com",
     "https://bedrock-runtime.us-east-1.api.aws",
     "https://BEDROCK-RUNTIME.US-EAST-1.AMAZONAWS.COM",
+    "https://bedrock-mantle.us-east-1.api.aws/anthropic",
   ])("labels %s as AWS", (baseUrl) => {
     expect(detectAnthropicProvider(baseUrl)).toBe("AWS");
   });
@@ -35,6 +36,7 @@ describe("detectAnthropicProvider", () => {
   it.each([
     "https://api.anthropic.com",
     "https://bedrock-runtime.us-east-1.amazonaws.com.evil.net",
+    "https://bedrock-mantle.us-east-1.api.aws.evil.net",
     "https://proxy.example.com/bedrock-runtime",
     "https://evilaiplatform.googleapis.com",
     "https://aiplatform.us.rep.googleapis.com.evil.net",

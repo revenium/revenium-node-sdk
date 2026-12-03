@@ -9,6 +9,7 @@ import {
 } from "../_core/prompt/extraction.js";
 import { runWithCallConfig } from "../_core/config/call-config.js";
 import type { EnforcementCriteria } from "../_core/enforcement/evaluator.js";
+import { streamEndReason } from "../_core/streaming/provider-stream.js";
 
 export type TrackUsageFn = (data: any) => void;
 
@@ -37,6 +38,7 @@ export class StreamingWrapper implements AsyncIterable<OpenAI.ChatCompletionChun
   private maxPromptSize: number;
   private forwardUsageChunk: boolean;
   private enforcementScope?: EnforcementCriteria;
+  private abortSignal?: AbortSignal;
 
   constructor(
     stream: AsyncIterable<OpenAI.ChatCompletionChunk>,
@@ -49,6 +51,7 @@ export class StreamingWrapper implements AsyncIterable<OpenAI.ChatCompletionChun
     forwardUsageChunk: boolean = true,
     startTime: number = Date.now(),
     enforcementScope?: EnforcementCriteria,
+    abortSignal?: AbortSignal,
   ) {
     this.stream = stream;
     this.config = config;
@@ -60,6 +63,7 @@ export class StreamingWrapper implements AsyncIterable<OpenAI.ChatCompletionChun
     this.forwardUsageChunk = forwardUsageChunk;
     this.startTime = startTime;
     this.enforcementScope = enforcementScope;
+    this.abortSignal = abortSignal;
     this.requestId = randomUUID();
     this.capturePrompts = runWithCallConfig(config, () => shouldCapturePrompts(metadata));
     this.maxPromptSize = runWithCallConfig(config, getMaxPromptSize);
@@ -127,7 +131,7 @@ export class StreamingWrapper implements AsyncIterable<OpenAI.ChatCompletionChun
         ? this.firstTokenTime - this.startTime
         : undefined;
 
-      this.track(this.finishReason, timeToFirstToken);
+      this.track(streamEndReason(this.finishReason, this.abortSignal), timeToFirstToken);
     } catch (error) {
       completed = true;
       this.track("error");

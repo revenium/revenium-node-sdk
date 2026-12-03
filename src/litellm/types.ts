@@ -34,6 +34,7 @@ export interface LiteLLMChatCompletionRequest {
   presence_penalty?: number;
   stop?: string | string[];
   stream?: boolean;
+  stream_options?: { include_usage?: boolean; [key: string]: unknown } | null;
   functions?: Array<{
     name: string;
     description?: string;

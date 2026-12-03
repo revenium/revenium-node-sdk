@@ -1,10 +1,12 @@
 import OpenAI from "openai";
 import { randomUUID } from "crypto";
 import { Config, UsageMetadata } from "../_core/types/index.js";
+import { getLogger } from "../_core/config/manager.js";
 import { runProviderCall } from "../_core/metering/metering-context.js";
 import { runWithCallConfig } from "../_core/config/call-config.js";
 import { isCostLimitRefusal } from "../_core/resilience/error-handler.js";
 import { enforceCostControls } from "../_core/enforcement/evaluator.js";
+import { resolveCallMetadata } from "../_core/metadata/metadata-builder.js";
 import { ProviderInfo } from "./provider-detection.js";
 import {
   MIDDLEWARE_SOURCE,
@@ -14,6 +16,18 @@ import {
   trackFailedCall,
   trackUsageAsync,
 } from "./middleware.js";
+
+function inputWithoutCacheWrite(inputTokens: number, cacheWriteTokens?: number): number {
+  if (!cacheWriteTokens || cacheWriteTokens <= 0) return inputTokens;
+  if (cacheWriteTokens > inputTokens) {
+    getLogger().warn(
+      "OpenAI Decisions cache-write tokens exceed input tokens, metering input unchanged",
+      { inputTokens, cacheWriteTokens },
+    );
+    return inputTokens;
+  }
+  return inputTokens - cacheWriteTokens;
+}
 
 type DecisionCreateParams = Record<string, unknown> & { model: string; input: unknown };
 
@@ -54,7 +68,7 @@ interface DecisionResult {
 
 interface OpenAIClientWithDecisions {
   decisions?: {
-    create(params: DecisionCreateParams): Promise<DecisionResult>;
+    create(params: Record<string, unknown>): Promise<DecisionResult>;
   };
 }
 
@@ -71,8 +85,9 @@ export class DecisionsInterface {
 
   private async meteredCreate(
     params: DecisionCreateParams,
-    metadata?: UsageMetadata,
+    callMetadata?: UsageMetadata,
   ): Promise<DecisionResult> {
+    const { metadata, cleanParams } = resolveCallMetadata(params, callMetadata);
     const decisionsAPI = (this.client as unknown as OpenAIClientWithDecisions).decisions;
     if (!decisionsAPI?.create) {
       throw new Error(
@@ -90,16 +105,19 @@ export class DecisionsInterface {
       const { result: decision, meteredElsewhere } = await runProviderCall(
         MIDDLEWARE_SOURCE,
         metadata,
-        () => decisionsAPI.create(params),
+        () => decisionsAPI.create(cleanParams),
       );
 
       if (meteredElsewhere) return decision;
 
+      const usage = extractResponsesUsage(decision);
+      const cacheWriteTokens = decision.usage?.input_tokens_details?.cache_write_tokens;
       trackUsageAsync({
         requestId,
         model: decision.model || params.model,
-        ...extractResponsesUsage(decision),
-        cacheCreationTokens: decision.usage?.input_tokens_details?.cache_write_tokens,
+        ...usage,
+        promptTokens: inputWithoutCacheWrite(usage.promptTokens, cacheWriteTokens),
+        cacheCreationTokens: cacheWriteTokens,
         duration: Date.now() - startTime,
         finishReason: "stop",
         usageMetadata: metadata,

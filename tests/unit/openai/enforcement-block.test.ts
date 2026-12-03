@@ -187,6 +187,21 @@ describe("enforcement blocks an OpenAI chat call with README-only configuration"
     expect(providerCreate).not.toHaveBeenCalled();
   });
 
+  it("stops a chat completion created with stream: true before the provider is called", async () => {
+    await loadRules();
+
+    const completions = new CompletionsInterface(client, getConfig() as Config, providerInfo);
+
+    await expect(
+      completions.create({
+        model: "gpt-4o",
+        messages: [{ role: "user", content: "hi" }],
+        stream: true,
+      }),
+    ).rejects.toBeInstanceOf(CostLimitExceeded);
+    expect(providerCreate).not.toHaveBeenCalled();
+  });
+
   it("lets a non-breached person through a per-person cap", async () => {
     servePayload({ rules: [perPersonRule] });
     await loadRules();
@@ -205,6 +220,21 @@ describe("enforcement blocks an OpenAI chat call with README-only configuration"
 
     await expect(
       completions.create(chatParams(), { subscriber: { email: "alice@example.com" } }),
+    ).rejects.toThrow("Cost limit exceeded: $7.50 of $5.00 daily limit reached");
+    expect(providerCreate).not.toHaveBeenCalled();
+  });
+
+  it("stops the breached person on a per-person cap when the metadata is inside the request", async () => {
+    servePayload({ rules: [perPersonRule] });
+    await loadRules();
+
+    const completions = new CompletionsInterface(client, getConfig() as Config, providerInfo);
+
+    await expect(
+      completions.create({
+        ...chatParams(),
+        usageMetadata: { subscriber: { email: "alice@example.com" } },
+      }),
     ).rejects.toThrow("Cost limit exceeded: $7.50 of $5.00 daily limit reached");
     expect(providerCreate).not.toHaveBeenCalled();
   });

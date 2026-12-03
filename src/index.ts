@@ -41,6 +41,7 @@ export type {
   JobOutcome,
   JobOutcomeAmendment,
   JobOutcomeRevisionEntry,
+  JobAgent,
   JobResource,
   ExecutionStatus,
   OutcomeType,

@@ -1,4 +1,5 @@
 import OpenAI from "openai";
+import type { Stream } from "openai/core/streaming";
 import type {
   ChatCompletionParseParams,
   ParsedChatCompletion,
@@ -18,7 +19,7 @@ import {
   type ResponseCreateParamsWithTools,
 } from "openai/lib/ResponsesParser";
 import { randomUUID } from "crypto";
-import { Config, ReveniumPayload, UsageMetadata, WithUsageMetadata } from "../_core/types/index.js";
+import { Config, ReveniumPayload, UsageMetadata } from "../_core/types/index.js";
 import { getLogger } from "../_core/config/manager.js";
 import { DEFAULT_IMAGE_MODEL } from "../_core/constants.js";
 import { sendToRevenium } from "../_core/metering/api-client.js";
@@ -42,14 +43,16 @@ import {
   getMaxPromptSize,
 } from "../_core/prompt/extraction.js";
 import { ProviderInfo, getProviderMetadata } from "./provider-detection.js";
+import { azureAudioModelName, azureImageModelName } from "./azure-model-name.js";
 import {
   isTerminalResponseStatus,
   mapResponsesStatusToStopReason,
   TERMINAL_RESPONSE_EVENTS,
 } from "./responses-stop-reason.js";
 import { MeteredRequestLedger } from "../_core/metering/metered-request-ledger.js";
-import { isImageStreamRequest, isAsyncIterable, instrumentImageStream } from "./image-streaming.js";
+import { isAsyncIterable, instrumentImageStream } from "./image-streaming.js";
 import { StreamingWrapper, type TrackUsageFn } from "./streaming.js";
+import { instrumentProviderStream, isStreamRequest } from "../_core/streaming/provider-stream.js";
 import { runProviderCall } from "../_core/metering/metering-context.js";
 import { runWithCallConfig } from "../_core/config/call-config.js";
 import { isCostLimitRefusal } from "../_core/resilience/error-handler.js";
@@ -58,7 +61,10 @@ import {
   enforceCostControls,
   type EnforcementCriteria,
 } from "../_core/enforcement/evaluator.js";
-import { resolveAgenticJobFields } from "../_core/metadata/metadata-builder.js";
+import {
+  resolveAgenticJobFields,
+  resolveCallMetadata,
+} from "../_core/metadata/metadata-builder.js";
 import { getRegion } from "../_core/metadata/trace-fields.js";
 
 interface ResponsesAPIResult {
@@ -174,6 +180,11 @@ type FailedCallTracking = Pick<
   | "messages"
   | "enforcementScope"
 > & { startTime: number };
+
+interface MeteredChatStream {
+  stream: Stream<OpenAI.ChatCompletionChunk>;
+  meter: (source: AsyncIterable<OpenAI.ChatCompletionChunk>) => StreamingWrapper;
+}
 
 export function trackUsageAsync(trackingData: UsageTracking): void {
   const logger = getLogger();
@@ -300,6 +311,17 @@ async function withServerRegion(
   return { ...payload, region: payload.region ?? (await getRegion()) ?? undefined };
 }
 
+function withAzureModelName(
+  payload: ReveniumPayload,
+  request: any,
+  providerInfo: ProviderInfo,
+  modelNamedBy: (deployment: string) => string | undefined,
+): ReveniumPayload {
+  if (!providerInfo.isAzure || typeof request?.model !== "string") return payload;
+  const model = modelNamedBy(request.model);
+  return model ? { ...payload, model } : payload;
+}
+
 export function trackImageUsageAsync(
   operationSubtype: ImageOperationSubtype,
   response: any,
@@ -318,17 +340,22 @@ export function trackImageUsageAsync(
   void (async () => {
     try {
       const payload = await withServerRegion(
-        buildImagePayload(
-          operationSubtype,
-          response,
+        withAzureModelName(
+          buildImagePayload(
+            operationSubtype,
+            response,
+            request,
+            startTime,
+            duration,
+            providerMeta.provider,
+            providerMeta.modelSource,
+            MIDDLEWARE_SOURCE,
+            metadata,
+            extra,
+          ),
           request,
-          startTime,
-          duration,
-          providerMeta.provider,
-          providerMeta.modelSource,
-          MIDDLEWARE_SOURCE,
-          metadata,
-          extra,
+          providerInfo,
+          azureImageModelName,
         ),
         providerInfo,
       );
@@ -362,16 +389,21 @@ export function trackAudioUsageAsync(
   void (async () => {
     try {
       const payload = await withServerRegion(
-        buildAudioPayload(
-          operationSubtype,
-          response,
+        withAzureModelName(
+          buildAudioPayload(
+            operationSubtype,
+            response,
+            request,
+            startTime,
+            duration,
+            providerMeta.provider,
+            providerMeta.modelSource,
+            MIDDLEWARE_SOURCE,
+            metadata,
+          ),
           request,
-          startTime,
-          duration,
-          providerMeta.provider,
-          providerMeta.modelSource,
-          MIDDLEWARE_SOURCE,
-          metadata,
+          providerInfo,
+          (deployment) => azureAudioModelName(deployment, operationSubtype),
         ),
         providerInfo,
       );
@@ -411,11 +443,27 @@ export class CompletionsInterface {
     private providerInfo: ProviderInfo,
   ) {}
 
-  async create(
+  create(
     params: OpenAI.ChatCompletionCreateParamsNonStreaming,
     metadata?: UsageMetadata,
-  ): Promise<OpenAI.ChatCompletion> {
-    return runWithCallConfig(this.config, () => this.meteredCreate(params, metadata));
+  ): Promise<OpenAI.ChatCompletion>;
+  create(
+    params: OpenAI.ChatCompletionCreateParamsStreaming,
+    metadata?: UsageMetadata,
+  ): Promise<Stream<OpenAI.ChatCompletionChunk>>;
+  create(
+    params: OpenAI.ChatCompletionCreateParams,
+    metadata?: UsageMetadata,
+  ): Promise<OpenAI.ChatCompletion | Stream<OpenAI.ChatCompletionChunk>>;
+  async create(
+    params: OpenAI.ChatCompletionCreateParams,
+    metadata?: UsageMetadata,
+  ): Promise<OpenAI.ChatCompletion | Stream<OpenAI.ChatCompletionChunk>> {
+    return runWithCallConfig(this.config, () =>
+      isStreamRequest(params)
+        ? this.meteredProviderStream(params, metadata)
+        : this.meteredCreate(params, metadata),
+    );
   }
 
   async parse<
@@ -429,8 +477,9 @@ export class CompletionsInterface {
 
   private async meteredCreate(
     params: OpenAI.ChatCompletionCreateParamsNonStreaming,
-    metadata?: UsageMetadata,
+    callMetadata?: UsageMetadata,
   ): Promise<OpenAI.ChatCompletion> {
+    const { metadata, cleanParams } = resolveCallMetadata(params, callMetadata);
     const enforcementScope = enforcementScopeFor(this.providerInfo, params.model, metadata);
     await enforceCostControls(enforcementScope);
 
@@ -441,7 +490,7 @@ export class CompletionsInterface {
       const { result: response, meteredElsewhere } = await runProviderCall(
         MIDDLEWARE_SOURCE,
         metadata,
-        () => this.client.chat.completions.create(params),
+        () => this.client.chat.completions.create(cleanParams),
       );
 
       if (meteredElsewhere) return response;
@@ -472,38 +521,81 @@ export class CompletionsInterface {
 
       return response;
     } catch (error) {
-      if (isCostLimitRefusal(error)) throw error;
-
-      trackFailedCall({
+      return this.rethrowFailedCall(error, {
         requestId,
         model: params.model,
         startTime,
         usageMetadata: metadata,
         isStreamed: false,
-        providerInfo: this.providerInfo,
         messages: params.messages,
         enforcementScope,
       });
-      throw error;
     }
+  }
+
+  private rethrowFailedCall(
+    error: unknown,
+    failedCall: Omit<FailedCallTracking, "providerInfo">,
+  ): never {
+    if (!isCostLimitRefusal(error)) {
+      trackFailedCall({ ...failedCall, providerInfo: this.providerInfo });
+    }
+    throw error;
   }
 
   async createStreaming(
     params: OpenAI.ChatCompletionCreateParamsStreaming,
     metadata?: UsageMetadata,
   ): Promise<StreamingWrapper> {
-    return runWithCallConfig(this.config, () => this.meteredCreateStreaming(params, metadata));
+    return runWithCallConfig(this.config, () => this.meteredStreamingWrapper(params, metadata));
   }
 
-  private async meteredCreateStreaming(
+  private async meteredProviderStream(
     params: OpenAI.ChatCompletionCreateParamsStreaming,
-    metadata?: UsageMetadata,
+    callMetadata?: UsageMetadata,
+  ): Promise<Stream<OpenAI.ChatCompletionChunk>> {
+    const { stream, meter } = await this.openStreamForCall(params, callMetadata);
+    return instrumentProviderStream(stream, meter);
+  }
+
+  private async meteredStreamingWrapper(
+    params: OpenAI.ChatCompletionCreateParamsStreaming,
+    callMetadata?: UsageMetadata,
   ): Promise<StreamingWrapper> {
+    const { stream, meter } = await this.openStreamForCall(params, callMetadata);
+    return meter(stream);
+  }
+
+  private async openStreamForCall(
+    params: OpenAI.ChatCompletionCreateParamsStreaming,
+    callMetadata?: UsageMetadata,
+  ): Promise<MeteredChatStream> {
+    const { metadata, cleanParams } = resolveCallMetadata(params, callMetadata);
     const enforcementScope = enforcementScopeFor(this.providerInfo, params.model, metadata);
     await enforceCostControls(enforcementScope);
     const startTime = Date.now();
-    const callerRequestedUsage = params.stream_options?.include_usage === true;
 
+    try {
+      return await this.openMeteredStream(cleanParams, metadata, enforcementScope, startTime);
+    } catch (error) {
+      return this.rethrowFailedCall(error, {
+        requestId: randomUUID(),
+        model: params.model,
+        startTime,
+        usageMetadata: metadata,
+        isStreamed: true,
+        messages: params.messages,
+        enforcementScope,
+      });
+    }
+  }
+
+  private async openMeteredStream(
+    params: OpenAI.ChatCompletionCreateParamsStreaming,
+    metadata: UsageMetadata | undefined,
+    enforcementScope: EnforcementCriteria,
+    startTime: number,
+  ): Promise<MeteredChatStream> {
     const { result: stream, meteredElsewhere } = await runProviderCall(
       MIDDLEWARE_SOURCE,
       metadata,
@@ -515,18 +607,22 @@ export class CompletionsInterface {
         }),
     );
 
-    return new StreamingWrapper(
-      stream,
-      this.config,
-      this.providerInfo,
-      params.model,
-      params.messages,
-      meteredElsewhere ? skipTracking : trackUsageAsync,
-      metadata,
-      callerRequestedUsage,
-      startTime,
-      enforcementScope,
-    );
+    const meter = (source: AsyncIterable<OpenAI.ChatCompletionChunk>) =>
+      new StreamingWrapper(
+        source,
+        this.config,
+        this.providerInfo,
+        params.model,
+        params.messages,
+        meteredElsewhere ? skipTracking : trackUsageAsync,
+        metadata,
+        params.stream_options?.include_usage === true,
+        startTime,
+        enforcementScope,
+        stream.controller?.signal,
+      );
+
+    return { stream, meter };
   }
 }
 
@@ -558,8 +654,9 @@ export class EmbeddingsInterface {
 
   private async meteredCreate(
     params: OpenAI.EmbeddingCreateParams,
-    metadata?: UsageMetadata,
+    callMetadata?: UsageMetadata,
   ): Promise<OpenAI.CreateEmbeddingResponse> {
+    const { metadata, cleanParams } = resolveCallMetadata(params, callMetadata);
     const enforcementScope = enforcementScopeFor(this.providerInfo, params.model, metadata);
     await enforceCostControls(enforcementScope);
     const startTime = Date.now();
@@ -568,7 +665,7 @@ export class EmbeddingsInterface {
     const { result: response, meteredElsewhere } = await runProviderCall(
       MIDDLEWARE_SOURCE,
       metadata,
-      () => this.client.embeddings.create(params),
+      () => this.client.embeddings.create(cleanParams),
     );
 
     if (meteredElsewhere) return response;
@@ -596,12 +693,15 @@ export class ImagesInterface {
     private providerInfo: ProviderInfo,
   ) {}
 
-  async generate(params: OpenAI.ImageGenerateParams): Promise<any> {
-    return runWithCallConfig(this.config, () => this.meteredGenerate(params));
+  async generate(params: OpenAI.ImageGenerateParams, metadata?: UsageMetadata): Promise<any> {
+    return runWithCallConfig(this.config, () => this.meteredGenerate(params, metadata));
   }
 
-  private async meteredGenerate(params: OpenAI.ImageGenerateParams): Promise<any> {
-    const { usageMetadata: metadata, ...cleanParams } = params as WithUsageMetadata<typeof params>;
+  private async meteredGenerate(
+    params: OpenAI.ImageGenerateParams,
+    callMetadata?: UsageMetadata,
+  ): Promise<any> {
+    const { metadata, cleanParams } = resolveCallMetadata(params, callMetadata);
     const enforcementScope = enforcementScopeFor(
       this.providerInfo,
       params.model || DEFAULT_IMAGE_MODEL,
@@ -611,7 +711,7 @@ export class ImagesInterface {
     const startTime = Date.now();
     const response = await this.originalImages.generate(cleanParams);
 
-    if (isImageStreamRequest(params) && isAsyncIterable(response)) {
+    if (isStreamRequest(params) && isAsyncIterable(response)) {
       return instrumentImageStream(
         response,
         "generation",
@@ -640,12 +740,15 @@ export class ImagesInterface {
     return response;
   }
 
-  async edit(params: OpenAI.ImageEditParams): Promise<any> {
-    return runWithCallConfig(this.config, () => this.meteredEdit(params));
+  async edit(params: OpenAI.ImageEditParams, metadata?: UsageMetadata): Promise<any> {
+    return runWithCallConfig(this.config, () => this.meteredEdit(params, metadata));
   }
 
-  private async meteredEdit(params: OpenAI.ImageEditParams): Promise<any> {
-    const { usageMetadata: metadata, ...cleanParams } = params as WithUsageMetadata<typeof params>;
+  private async meteredEdit(
+    params: OpenAI.ImageEditParams,
+    callMetadata?: UsageMetadata,
+  ): Promise<any> {
+    const { metadata, cleanParams } = resolveCallMetadata(params, callMetadata);
     const enforcementScope = enforcementScopeFor(
       this.providerInfo,
       params.model || DEFAULT_IMAGE_MODEL,
@@ -655,7 +758,7 @@ export class ImagesInterface {
     const startTime = Date.now();
     const response = await this.originalImages.edit(cleanParams);
 
-    if (isImageStreamRequest(params) && isAsyncIterable(response)) {
+    if (isStreamRequest(params) && isAsyncIterable(response)) {
       return instrumentImageStream(
         response,
         "edit",
@@ -684,12 +787,18 @@ export class ImagesInterface {
     return response;
   }
 
-  async createVariation(params: OpenAI.ImageCreateVariationParams): Promise<any> {
-    return runWithCallConfig(this.config, () => this.meteredCreateVariation(params));
+  async createVariation(
+    params: OpenAI.ImageCreateVariationParams,
+    metadata?: UsageMetadata,
+  ): Promise<any> {
+    return runWithCallConfig(this.config, () => this.meteredCreateVariation(params, metadata));
   }
 
-  private async meteredCreateVariation(params: OpenAI.ImageCreateVariationParams): Promise<any> {
-    const { usageMetadata: metadata, ...cleanParams } = params as WithUsageMetadata<typeof params>;
+  private async meteredCreateVariation(
+    params: OpenAI.ImageCreateVariationParams,
+    callMetadata?: UsageMetadata,
+  ): Promise<any> {
+    const { metadata, cleanParams } = resolveCallMetadata(params, callMetadata);
     const enforcementScope = enforcementScopeFor(
       this.providerInfo,
       params.model || DEFAULT_IMAGE_MODEL,
@@ -722,12 +831,18 @@ export class AudioTranscriptionsInterface {
     private providerInfo: ProviderInfo,
   ) {}
 
-  async create(params: OpenAI.Audio.TranscriptionCreateParams): Promise<any> {
-    return runWithCallConfig(this.config, () => this.meteredCreate(params));
+  async create(
+    params: OpenAI.Audio.TranscriptionCreateParams,
+    metadata?: UsageMetadata,
+  ): Promise<any> {
+    return runWithCallConfig(this.config, () => this.meteredCreate(params, metadata));
   }
 
-  private async meteredCreate(params: OpenAI.Audio.TranscriptionCreateParams): Promise<any> {
-    const { usageMetadata: metadata, ...cleanParams } = params as WithUsageMetadata<typeof params>;
+  private async meteredCreate(
+    params: OpenAI.Audio.TranscriptionCreateParams,
+    callMetadata?: UsageMetadata,
+  ): Promise<any> {
+    const { metadata, cleanParams } = resolveCallMetadata(params, callMetadata);
     const enforcementScope = enforcementScopeFor(this.providerInfo, params.model, metadata);
     await enforceCostControls(enforcementScope);
     const startTime = Date.now();
@@ -757,12 +872,18 @@ export class AudioTranslationsInterface {
     private providerInfo: ProviderInfo,
   ) {}
 
-  async create(params: OpenAI.Audio.TranslationCreateParams): Promise<any> {
-    return runWithCallConfig(this.config, () => this.meteredCreate(params));
+  async create(
+    params: OpenAI.Audio.TranslationCreateParams,
+    metadata?: UsageMetadata,
+  ): Promise<any> {
+    return runWithCallConfig(this.config, () => this.meteredCreate(params, metadata));
   }
 
-  private async meteredCreate(params: OpenAI.Audio.TranslationCreateParams): Promise<any> {
-    const { usageMetadata: metadata, ...cleanParams } = params as WithUsageMetadata<typeof params>;
+  private async meteredCreate(
+    params: OpenAI.Audio.TranslationCreateParams,
+    callMetadata?: UsageMetadata,
+  ): Promise<any> {
+    const { metadata, cleanParams } = resolveCallMetadata(params, callMetadata);
     const enforcementScope = enforcementScopeFor(this.providerInfo, params.model, metadata);
     await enforceCostControls(enforcementScope);
     const startTime = Date.now();
@@ -790,12 +911,15 @@ export class AudioSpeechInterface {
     private providerInfo: ProviderInfo,
   ) {}
 
-  async create(params: OpenAI.Audio.SpeechCreateParams): Promise<any> {
-    return runWithCallConfig(this.config, () => this.meteredCreate(params));
+  async create(params: OpenAI.Audio.SpeechCreateParams, metadata?: UsageMetadata): Promise<any> {
+    return runWithCallConfig(this.config, () => this.meteredCreate(params, metadata));
   }
 
-  private async meteredCreate(params: OpenAI.Audio.SpeechCreateParams): Promise<any> {
-    const { usageMetadata: metadata, ...cleanParams } = params as WithUsageMetadata<typeof params>;
+  private async meteredCreate(
+    params: OpenAI.Audio.SpeechCreateParams,
+    callMetadata?: UsageMetadata,
+  ): Promise<any> {
+    const { metadata, cleanParams } = resolveCallMetadata(params, callMetadata);
     const enforcementScope = enforcementScopeFor(this.providerInfo, params.model, metadata);
     await enforceCostControls(enforcementScope);
     const startTime = Date.now();
@@ -854,8 +978,9 @@ export class ResponsesInterface {
 
   private async meteredCreate(
     params: Record<string, unknown>,
-    metadata?: UsageMetadata,
+    callMetadata?: UsageMetadata,
   ): Promise<ResponsesAPIResult | ResponsesStream> {
+    const { metadata, cleanParams } = resolveCallMetadata(params, callMetadata);
     const responsesAPI = (this.client as unknown as OpenAIClientWithResponses).responses;
     if (!responsesAPI?.create) {
       throw new Error("Responses API not available in this OpenAI SDK version");
@@ -872,12 +997,12 @@ export class ResponsesInterface {
     const isStreamed = Boolean(params.stream);
 
     try {
-      const result = await responsesAPI.create(params);
+      const result = await responsesAPI.create(cleanParams);
 
       if (isStreamed) {
         return this.instrumentStream(
           result as ResponsesStream,
-          params,
+          cleanParams,
           startTime,
           requestId,
           enforcementScope,
@@ -888,7 +1013,7 @@ export class ResponsesInterface {
       const response = result as ResponsesAPIResult;
 
       if (!isTerminalResponseStatus(response.status)) {
-        this.deferToCollection(response, params, enforcementScope, metadata);
+        this.deferToCollection(response, cleanParams, enforcementScope, metadata);
         return response;
       }
 
@@ -1029,35 +1154,9 @@ export class ResponsesInterface {
     enforcementScope: EnforcementCriteria,
     metadata?: UsageMetadata,
   ): ResponsesStream {
-    const providerStream = stream as { iterator?: () => AsyncIterator<unknown> };
-
-    if (typeof providerStream.iterator !== "function") {
-      return this.meterResponseStream(
-        stream,
-        params,
-        startTime,
-        requestId,
-        enforcementScope,
-        metadata,
-      );
-    }
-
-    const originalIterator = providerStream.iterator.bind(providerStream);
-    let instrumented = false;
-    providerStream.iterator = () => {
-      if (instrumented) return originalIterator();
-      instrumented = true;
-      return this.meterResponseStream(
-        { [Symbol.asyncIterator]: originalIterator },
-        params,
-        startTime,
-        requestId,
-        enforcementScope,
-        metadata,
-      );
-    };
-
-    return stream;
+    return instrumentProviderStream(stream, (source) =>
+      this.meterResponseStream(source, params, startTime, requestId, enforcementScope, metadata),
+    );
   }
 
   private async *meterResponseStream(

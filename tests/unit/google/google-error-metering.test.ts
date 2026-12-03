@@ -2,6 +2,7 @@ import type { Logger } from "../../../src/_core/types/index";
 import {
   createGeminiReply,
   createJsonResponse,
+  createMp4Video,
   createSseResponse,
   drain,
   stubGoogleAuth,
@@ -17,6 +18,10 @@ const PROMPT_TOKENS = 9;
 const CANDIDATE_TOKENS = 2;
 const TOTAL_TOKENS = 11;
 const VIDEO_SECONDS = 8;
+const REFERENCE_VIDEO = createMp4Video({
+  timescale: 1000,
+  duration: VIDEO_SECONDS * 1000,
+}).toString("base64");
 
 const REVENIUM_ENV_KEYS = [
   "REVENIUM_METERING_API_KEY",
@@ -357,7 +362,10 @@ describe("Google failure metering", () => {
       "extendVideo",
       { model: "veo-2.0-generate-001", prompt: "a cat", referenceVideo: "video", duration: 8 },
     ],
-    ["upscaleVideo", { model: "veo-2.0-generate-001", referenceVideo: "video", resolution: "4k" }],
+    [
+      "upscaleVideo",
+      { model: "veo-2.0-generate-001", referenceVideo: REFERENCE_VIDEO, resolution: "4k" },
+    ],
   ])(
     "records a failed Vertex %s as an error with no billable seconds",
     async (method, request) => {
@@ -391,6 +399,41 @@ describe("Google failure metering", () => {
       expect(payload.durationSeconds).toBe(0);
       expect((payload.attributes as Record<string, unknown>).video_duration_seconds).toBe(0);
       expect(payload.errorReason).toContain("safety");
+    },
+    20000,
+  );
+
+  it.each([
+    ["a reference video that is not an MP4", "video"],
+    ["a reference video that is not a string", undefined],
+  ])(
+    "records a failed Vertex upscale with %s as an error without warning",
+    async (_case, referenceVideo) => {
+      Object.assign(process.env, VERTEX_ENV);
+      const { warnings } = recordSetupMessages();
+
+      const meteringFetch = createFetchMock((url) => {
+        if (url.includes(":predictLongRunning")) {
+          return googleError(400, "referenceVideo is required");
+        }
+        return undefined;
+      });
+      global.fetch = meteringFetch;
+
+      const { VertexAIController } = await import("../../../src/google/vertex/index");
+      await expect(
+        new VertexAIController().upscaleVideo({
+          model: "veo-2.0-generate-001",
+          referenceVideo: referenceVideo as string,
+        }),
+      ).rejects.toThrow("referenceVideo is required");
+
+      await waitForMeteringCalls(meteringFetch, 1, VIDEO_URL);
+
+      const payload = readMeteringRequest(meteringFetch, VIDEO_URL);
+      expect(payload.stopReason).toBe("ERROR");
+      expect(payload.durationSeconds).toBe(0);
+      expect(warnings).not.toContainEqual(expect.stringContaining("upscale duration"));
     },
     20000,
   );
@@ -504,6 +547,87 @@ describe("Google failure metering", () => {
     const payload = readMeteringRequest(meteringFetch, VIDEO_URL);
     expect(payload.stopReason).toBe("END");
     expect(payload.durationSeconds).toBe(VIDEO_SECONDS);
+  }, 20000);
+
+  it("records a successful Vertex upscale with the reference video's seconds", async () => {
+    Object.assign(process.env, VERTEX_ENV);
+
+    const meteringFetch = successfulGoogleFetch();
+    global.fetch = meteringFetch;
+
+    const { VertexAIController } = await import("../../../src/google/vertex/index");
+    const result = await new VertexAIController().upscaleVideo({
+      model: "veo-2.0-generate-001",
+      referenceVideo: REFERENCE_VIDEO,
+      resolution: "4k",
+    });
+
+    await waitForMeteringCalls(meteringFetch, 1, VIDEO_URL);
+
+    const payload = readMeteringRequest(meteringFetch, VIDEO_URL);
+    expect(payload.stopReason).toBe("END");
+    expect(payload.operationSubtype).toBe("upscale");
+    expect(payload.durationSeconds).toBe(VIDEO_SECONDS);
+    expect((payload.attributes as Record<string, unknown>).video_duration_seconds).toBe(
+      VIDEO_SECONDS,
+    );
+    expect(result.metadata?.duration).toBe(VIDEO_SECONDS);
+  }, 20000);
+
+  it("bills a stated sourceDurationSeconds over the measured length", async () => {
+    Object.assign(process.env, VERTEX_ENV);
+    const statedSeconds = 12;
+
+    const meteringFetch = successfulGoogleFetch();
+    global.fetch = meteringFetch;
+
+    const { VertexAIController } = await import("../../../src/google/vertex/index");
+    const result = await new VertexAIController().upscaleVideo({
+      model: "veo-2.0-generate-001",
+      referenceVideo: REFERENCE_VIDEO,
+      sourceDurationSeconds: statedSeconds,
+    });
+
+    await waitForMeteringCalls(meteringFetch, 1, VIDEO_URL);
+
+    const payload = readMeteringRequest(meteringFetch, VIDEO_URL);
+    expect(payload.durationSeconds).toBe(statedSeconds);
+    expect((payload.attributes as Record<string, unknown>).video_duration_seconds).toBe(
+      statedSeconds,
+    );
+    expect(result.metadata?.duration).toBe(statedSeconds);
+
+    const [[, vertexRequest]] = providerCalls(meteringFetch, ":predictLongRunning") as [
+      string,
+      RequestInit,
+    ][];
+    expect(vertexRequest.body as string).not.toContain("sourceDurationSeconds");
+  }, 20000);
+
+  it("warns and records no seconds when the reference video length cannot be read", async () => {
+    Object.assign(process.env, VERTEX_ENV);
+    const { warnings } = recordSetupMessages();
+
+    const meteringFetch = successfulGoogleFetch();
+    global.fetch = meteringFetch;
+
+    const { VertexAIController } = await import("../../../src/google/vertex/index");
+    const result = await new VertexAIController().upscaleVideo({
+      model: "veo-2.0-generate-001",
+      referenceVideo: "video",
+    });
+
+    expect(result.response.videos).toEqual([
+      { bytesBase64Encoded: "video", mimeType: "video/mp4" },
+    ]);
+
+    await waitForMeteringCalls(meteringFetch, 1, VIDEO_URL);
+
+    const payload = readMeteringRequest(meteringFetch, VIDEO_URL);
+    expect(payload.stopReason).toBe("END");
+    expect(payload.durationSeconds).toBeUndefined();
+    expect((payload.attributes as Record<string, unknown>).video_duration_seconds).toBe(0);
+    expect(warnings).toContainEqual(expect.stringContaining("upscale duration"));
   }, 20000);
 
   it("records a failed Vertex embedding as an error without counting tokens", async () => {

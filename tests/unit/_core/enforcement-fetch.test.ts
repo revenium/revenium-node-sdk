@@ -83,10 +83,11 @@ describe("enforcement rules fetch", () => {
     delete process.env[ENV_VARS.REVENIUM_API_KEY];
     delete process.env[ENV_VARS.REVENIUM_BASE_URL];
     delete process.env[ENV_VARS.TEAM_ID];
+    delete process.env[ENV_VARS.ENFORCEMENT_POLL_INTERVAL];
   });
 
   async function pollOnce(): Promise<void> {
-    await jest.advanceTimersByTimeAsync(ENFORCEMENT_CONFIG.POLL_INTERVAL);
+    await jest.advanceTimersByTimeAsync(ENFORCEMENT_CONFIG.DEFAULT_POLL_INTERVAL);
   }
 
   it("requests the served enforcement address with README-only configuration", async () => {
@@ -182,7 +183,7 @@ describe("enforcement rules fetch", () => {
 
     fetchMock.mockResolvedValue(respondWith(503));
     await jest.advanceTimersByTimeAsync(
-      ENFORCEMENT_CONFIG.MAX_RULE_AGE + ENFORCEMENT_CONFIG.POLL_INTERVAL,
+      ENFORCEMENT_CONFIG.MAX_RULE_AGE + ENFORCEMENT_CONFIG.DEFAULT_POLL_INTERVAL,
     );
   }
 
@@ -254,6 +255,76 @@ describe("enforcement rules fetch", () => {
 
     await pollOnce();
     expect(fetchMock).toHaveBeenCalledTimes(3);
+  });
+
+  it("refreshes on the default interval without the variable and on the configured one with it", async () => {
+    fetchMock.mockResolvedValue(respondWith(204));
+
+    startEnforcementPolling();
+    await jest.advanceTimersByTimeAsync(0);
+    await jest.advanceTimersByTimeAsync(29_900);
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+
+    await jest.advanceTimersByTimeAsync(100);
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+
+    stopEnforcementPolling();
+    fetchMock.mockClear();
+    process.env[ENV_VARS.ENFORCEMENT_POLL_INTERVAL] = "10";
+
+    startEnforcementPolling();
+    await jest.advanceTimersByTimeAsync(0);
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+
+    await jest.advanceTimersByTimeAsync(9_900);
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+
+    await jest.advanceTimersByTimeAsync(100);
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+  });
+
+  it("a 429 never polls sooner than the configured interval", async () => {
+    process.env[ENV_VARS.ENFORCEMENT_POLL_INTERVAL] = "5";
+    fetchMock.mockResolvedValue(respondWith(429, undefined, "1"));
+
+    startEnforcementPolling();
+    await jest.advanceTimersByTimeAsync(0);
+
+    await jest.advanceTimersByTimeAsync(4_999);
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+
+    await jest.advanceTimersByTimeAsync(1);
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+  });
+
+  it("warns once when the interval is raised to the minimum", async () => {
+    process.env[ENV_VARS.ENFORCEMENT_POLL_INTERVAL] = "2";
+    fetchMock.mockResolvedValue(respondWith(204));
+
+    startEnforcementPolling();
+    startEnforcementPolling();
+    await jest.advanceTimersByTimeAsync(0);
+
+    const intervalWarnings = warn.mock.calls.filter(([message]) =>
+      String(message).includes(ENV_VARS.ENFORCEMENT_POLL_INTERVAL),
+    );
+    expect(intervalWarnings).toHaveLength(1);
+  });
+
+  it("rules still expire 300 s after the last successful fetch at a 5 s interval", async () => {
+    process.env[ENV_VARS.ENFORCEMENT_POLL_INTERVAL] = "5";
+    fetchMock.mockResolvedValueOnce(respondWith(200, { rules: [buildRule(1)] }));
+    fetchMock.mockResolvedValue(respondWith(503));
+
+    startEnforcementPolling();
+    await jest.advanceTimersByTimeAsync(5_000);
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+
+    await jest.advanceTimersByTimeAsync(294_000);
+    expect(() => enforcePreCallRules({})).toThrow(CostLimitExceeded);
+
+    await jest.advanceTimersByTimeAsync(2_000);
+    expect(() => enforcePreCallRules({})).not.toThrow();
   });
 
   it("treats a 408 as a transient failure instead of a configuration problem", async () => {

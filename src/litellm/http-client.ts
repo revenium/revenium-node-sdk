@@ -12,7 +12,8 @@ import {
 } from "./tracking.js";
 import { claimMetering, getCallUsageMetadata } from "../_core/metering/metering-context.js";
 import { enforceCostControls } from "../_core/enforcement/evaluator.js";
-import { StreamingResponseParser } from "./sse-parser.js";
+import { StreamingResponseParser, resetStreamUsageWarning } from "./sse-parser.js";
+import { createUsageChunkFilter } from "./usage-chunk-filter.js";
 import type {
   LiteLLMConfig,
   LiteLLMUsageMetadata,
@@ -140,21 +141,7 @@ async function handleStreamingResponse(
   const requestBody = extractRequestBody(requestContext.body);
 
   if (!response.body) {
-    trackUsageAsync({
-      requestId,
-      model,
-      promptTokens: 0,
-      completionTokens: 0,
-      totalTokens: 0,
-      duration,
-      finishReason: "stop",
-      usageMetadata: requestContext.metadata,
-      isStreamed: true,
-      timeToFirstToken: duration,
-      responseFormat,
-      request: requestBody,
-      enforcementScope: requestContext.enforcementScope,
-    });
+    logger.debug("LiteLLM streamed chat answered without a body", { requestId, model });
     return;
   }
 
@@ -172,22 +159,6 @@ async function handleStreamingResponse(
     logger.error("Error parsing streaming response", {
       error: error instanceof Error ? error.message : String(error),
       requestId,
-    });
-
-    trackUsageAsync({
-      requestId,
-      model,
-      promptTokens: 0,
-      completionTokens: 0,
-      totalTokens: 0,
-      duration,
-      finishReason: "error",
-      usageMetadata: requestContext.metadata,
-      isStreamed: true,
-      timeToFirstToken: duration,
-      responseFormat,
-      request: requestBody,
-      enforcementScope: requestContext.enforcementScope,
     });
   }
 }
@@ -223,7 +194,6 @@ async function handleEmbeddingResponse(
 
 async function handleSuccessfulResponse(
   requestContext: RequestContext,
-  _originalResponse: Response,
   responseClone: Response,
   requestId: string,
   duration: number,
@@ -286,6 +256,55 @@ function withOrganizationDefaults(
   };
 }
 
+function acceptsStreamOptions(streamOptions: unknown): boolean {
+  return (
+    streamOptions == null || (typeof streamOptions === "object" && !Array.isArray(streamOptions))
+  );
+}
+
+function isStreamWithoutRequestedUsage(
+  body: RequestBody,
+  requestBody: LiteLLMChatCompletionRequest | undefined,
+): requestBody is LiteLLMChatCompletionRequest {
+  return (
+    typeof body === "string" &&
+    requestBody?.stream === true &&
+    acceptsStreamOptions(requestBody.stream_options) &&
+    requestBody.stream_options?.include_usage !== true
+  );
+}
+
+function withRequestedStreamUsage(
+  requestBody: LiteLLMChatCompletionRequest,
+  headers: Headers,
+): RequestInit {
+  const outgoingHeaders = new Headers(headers);
+  outgoingHeaders.delete("content-length");
+  return {
+    headers: outgoingHeaders,
+    body: JSON.stringify({
+      ...requestBody,
+      stream_options: { ...requestBody.stream_options, include_usage: true },
+    }),
+  };
+}
+
+function withoutUsageOnlyChunks(response: Response): Response {
+  if (!response.body) return response;
+  const headers = new Headers(response.headers);
+  headers.delete("content-length");
+  const filtered = new Response(response.body.pipeThrough(createUsageChunkFilter()), {
+    status: response.status,
+    statusText: response.statusText,
+    headers,
+  });
+  return Object.defineProperties(filtered, {
+    url: { value: response.url },
+    redirected: { value: response.redirected },
+    type: { value: response.type },
+  });
+}
+
 function createPatchedFetch(): typeof fetch {
   return async function patchedFetch(input: any, init?: RequestInit): Promise<Response> {
     const logger = getLogger();
@@ -299,6 +318,7 @@ function createPatchedFetch(): typeof fetch {
 
     const rawHeaders = init?.headers ? Object.fromEntries(new Headers(init.headers)) : {};
     const body = (init?.body as RequestBody) || null;
+    const requestBody = extractRequestBody(body);
     const metadata = withOrganizationDefaults(
       mergeCallMetadata(extractMetadataFromHeaders(rawHeaders), getCallUsageMetadata()),
       litellmConfig,
@@ -306,7 +326,7 @@ function createPatchedFetch(): typeof fetch {
 
     const enforcementScope = buildLiteLLMEnforcementCriteria(
       metadata,
-      extractRequestBody(body)?.model || "unknown",
+      requestBody?.model || "unknown",
     );
     await enforceCostControls(enforcementScope);
 
@@ -330,17 +350,20 @@ function createPatchedFetch(): typeof fetch {
 
       if (!originalFetch) throw new Error("Original fetch function not available");
 
-      const response = await originalFetch(input, { ...init, headers });
+      const injectsUsage = isStreamWithoutRequestedUsage(body, requestBody);
+      const outgoing = injectsUsage ? withRequestedStreamUsage(requestBody, headers) : { headers };
+      const response = await originalFetch(input, { ...init, ...outgoing });
 
       if (response.ok && requestContext.method === "POST") {
         const duration = Date.now() - requestContext.startTime;
+        const meteringResponse = response.clone();
         claimMetering(MIDDLEWARE_SOURCE);
         void runWithCallConfig(callConfig, () =>
-          handleSuccessfulResponse(requestContext, response, response.clone(), requestId, duration),
+          handleSuccessfulResponse(requestContext, meteringResponse, requestId, duration),
         );
       }
 
-      return response;
+      return injectsUsage && response.ok ? withoutUsageOnlyChunks(response) : response;
     } catch (error) {
       logger.error("LiteLLM Proxy request error", {
         error: error instanceof Error ? error.message : String(error),
@@ -405,4 +428,5 @@ export function resetHttpClientManager(): void {
   isPatched = false;
   originalFetch = null;
   litellmConfig = null;
+  resetStreamUsageWarning();
 }
