@@ -74,6 +74,8 @@ export {
   detectFromEndpointId,
   correctFromResponse,
   detectMediaType,
+  detectImageSubtype,
+  detectVideoSubtype,
 } from "./media-type-detector.js";
 
 export { trackFalUsageAsync, sendFalMetrics } from "./tracking.js";

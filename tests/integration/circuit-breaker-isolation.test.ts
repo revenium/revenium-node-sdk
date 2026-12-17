@@ -5,12 +5,14 @@ import {
   executeWithMeteringCircuitBreaker,
   executeWithEnforcementCircuitBreaker,
   resetMeteringCircuitBreaker,
-  resetEnforcementCircuitBreaker,
+  resetEnforcementCircuitBreakers,
 } from "../../src/_core/resilience/circuit-breaker";
+
+const SCOPE_KEY = "scope-a";
 
 beforeEach(() => {
   resetMeteringCircuitBreaker();
-  resetEnforcementCircuitBreaker();
+  resetEnforcementCircuitBreakers();
 });
 
 describe("metering vs enforcement circuit breaker isolation", () => {
@@ -26,23 +28,25 @@ describe("metering vs enforcement circuit breaker isolation", () => {
       executeWithMeteringCircuitBreaker(() => Promise.resolve("late metering call")),
     ).rejects.toThrow("Circuit breaker is OPEN");
 
-    const enforcementResult = await executeWithEnforcementCircuitBreaker(() =>
+    const enforcementResult = await executeWithEnforcementCircuitBreaker(SCOPE_KEY, () =>
       Promise.resolve("enforcement-rules-fetched"),
     );
     expect(enforcementResult).toBe("enforcement-rules-fetched");
-    expect(getEnforcementCircuitBreaker().getState()).toBe(CircuitState.CLOSED);
+    expect(getEnforcementCircuitBreaker(SCOPE_KEY).getState()).toBe(CircuitState.CLOSED);
   });
 
   it("enforcement breaker OPEN does not block metering calls", async () => {
     for (let i = 0; i < 12; i++) {
-      await executeWithEnforcementCircuitBreaker(() =>
+      await executeWithEnforcementCircuitBreaker(SCOPE_KEY, () =>
         Promise.reject(new Error("enforcement 503")),
       ).catch(() => {});
     }
-    expect(getEnforcementCircuitBreaker().getState()).toBe(CircuitState.OPEN);
+    expect(getEnforcementCircuitBreaker(SCOPE_KEY).getState()).toBe(CircuitState.OPEN);
 
     await expect(
-      executeWithEnforcementCircuitBreaker(() => Promise.resolve("late enforcement call")),
+      executeWithEnforcementCircuitBreaker(SCOPE_KEY, () =>
+        Promise.resolve("late enforcement call"),
+      ),
     ).rejects.toThrow("Circuit breaker is OPEN");
 
     const meteringResult = await executeWithMeteringCircuitBreaker(() =>
@@ -55,9 +59,11 @@ describe("metering vs enforcement circuit breaker isolation", () => {
   it("interleaved failures on both paths trip each breaker independently", async () => {
     for (let i = 0; i < 12; i++) {
       await executeWithMeteringCircuitBreaker(() => Promise.reject(new Error("m"))).catch(() => {});
-      await executeWithEnforcementCircuitBreaker(() => Promise.resolve("ok")).catch(() => {});
+      await executeWithEnforcementCircuitBreaker(SCOPE_KEY, () => Promise.resolve("ok")).catch(
+        () => {},
+      );
     }
     expect(getMeteringCircuitBreaker().getState()).toBe(CircuitState.OPEN);
-    expect(getEnforcementCircuitBreaker().getState()).toBe(CircuitState.CLOSED);
+    expect(getEnforcementCircuitBreaker(SCOPE_KEY).getState()).toBe(CircuitState.CLOSED);
   });
 });

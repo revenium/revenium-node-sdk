@@ -1,4 +1,5 @@
 import { createReveniumConfig, createHungFetch } from "../../helpers/fixtures";
+import { createAnthropicTrackingData } from "../../helpers/anthropic-metering";
 import { METERING_REQUEST_TIMEOUT_MS } from "../../../src/_core/constants";
 import type { Logger } from "../../../src/_core/types";
 
@@ -13,17 +14,7 @@ const originalFetch = global.fetch;
 const TIMEOUT_MESSAGE = `Revenium metering request timed out after ${METERING_REQUEST_TIMEOUT_MS} ms`;
 
 function createTrackingData() {
-  return {
-    requestId: "req-anthropic-timeout",
-    model: "claude-3-5-sonnet-20241022",
-    inputTokens: 10,
-    outputTokens: 5,
-    duration: 120,
-    isStreamed: false,
-    stopReason: "end_turn",
-    requestTime: new Date(),
-    responseTime: new Date(),
-  };
+  return createAnthropicTrackingData({ requestId: "req-anthropic-timeout" });
 }
 
 beforeEach(async () => {
@@ -56,22 +47,19 @@ afterEach(() => {
 });
 
 describe("Anthropic tracking when the metering request hangs", () => {
-  it("warns naming the timeout and rejects with MeteringTimeoutError when failSilent is off", async () => {
+  it("warns that the record is buffered for retry and resolves when failSilent is off", async () => {
     setConfig(createReveniumConfig({ failSilent: false, maxRetries: 3 }));
 
-    const outcome = expect(trackUsageAsync(createTrackingData())).rejects.toMatchObject({
-      name: "MeteringTimeoutError",
-      code: "METERING_TIMEOUT",
-      message: TIMEOUT_MESSAGE,
-    });
+    const tracking = trackUsageAsync(createTrackingData());
     await jest.advanceTimersByTimeAsync(METERING_REQUEST_TIMEOUT_MS);
 
-    await outcome;
+    await expect(tracking).resolves.toBeUndefined();
     expect(global.fetch).toHaveBeenCalledTimes(1);
-    expect(logger.warn).toHaveBeenCalledWith("Anthropic tracking failed", {
+    expect(logger.warn).toHaveBeenCalledWith("Anthropic tracking record buffered for retry", {
       error: TIMEOUT_MESSAGE,
       requestId: "req-anthropic-timeout",
     });
+    expect(logger.error).not.toHaveBeenCalledWith("Anthropic tracking failed", expect.anything());
   });
 
   it("warns naming the timeout and resolves when failSilent is on", async () => {

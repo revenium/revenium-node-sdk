@@ -1,4 +1,4 @@
-import { UsageMetadata } from "../_core/types/index.js";
+import { PriorityTier, UsageMetadata } from "../_core/types/index.js";
 
 export interface GoogleUsageMetadata extends UsageMetadata {
   subscriberEmail?: string;
@@ -6,6 +6,7 @@ export interface GoogleUsageMetadata extends UsageMetadata {
   subscriberCredentialName?: string;
   subscriberCredential?: string;
   modelSource?: string;
+  priorityTier?: PriorityTier;
 }
 
 export interface IGoogleResponse {
@@ -112,7 +113,6 @@ export interface IGoogleImageResponse {
     aspectRatio?: string;
     resolution?: string;
     quality?: string;
-    serviceTier?: string;
     region?: string;
     asyncJobId?: string;
     batchJobId?: string;
@@ -174,7 +174,6 @@ export interface IGoogleVideoResponse {
     resolution?: string;
     frameRate?: number;
     quality?: string;
-    serviceTier?: string;
     region?: string;
     asyncJobId?: string;
   };

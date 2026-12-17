@@ -37,7 +37,10 @@ function sse(events: object[]): string {
   return events.map((event) => `data: ${JSON.stringify(event)}\n\n`).join("") + "data: [DONE]\n\n";
 }
 
-function createProxyFetch(reportsUsage = true): jest.Mock {
+function createProxyFetch(
+  reportsUsage = true,
+  responseFields: Record<string, unknown> = {},
+): jest.Mock {
   return jest.fn((_input: unknown, init?: RequestInit) => {
     const request = JSON.parse(String(init?.body));
 
@@ -52,6 +55,7 @@ function createProxyFetch(reportsUsage = true): jest.Mock {
               { index: 0, message: { role: "assistant", content: "hi" }, finish_reason: "stop" },
             ],
             usage: USAGE,
+            ...responseFields,
           }),
           { status: 200, headers: { "content-type": "application/json" } },
         ),
@@ -60,8 +64,12 @@ function createProxyFetch(reportsUsage = true): jest.Mock {
 
     const sendsUsage = reportsUsage && request.stream_options?.include_usage === true;
     const events = sendsUsage ? [...CONTENT_EVENTS, USAGE_EVENT] : CONTENT_EVENTS;
+    const streamedEvents = events.map((event) => ({ ...event, ...responseFields }));
     return Promise.resolve(
-      new Response(sse(events), { status: 200, headers: { "content-type": "text/event-stream" } }),
+      new Response(sse(streamedEvents), {
+        status: 200,
+        headers: { "content-type": "text/event-stream" },
+      }),
     );
   });
 }
@@ -374,5 +382,77 @@ describe("LiteLLM streamed chat usage", () => {
         totalTokenCount: 18,
       }),
     );
+  });
+});
+
+describe("LiteLLM call fields on the metered record", () => {
+  const BEDROCK_MODEL = "bedrock/anthropic.claude-3-5-sonnet-20241022-v2:0";
+
+  function initializeWithFingerprint(systemFingerprint: string): void {
+    global.fetch = createProxyFetch(true, { system_fingerprint: systemFingerprint });
+    expect(initialize()).toBe(true);
+  }
+
+  it("sends the request temperature, the response fingerprint and the Bedrock model host", async () => {
+    initializeWithFingerprint("fp_lite");
+
+    await chat({
+      model: BEDROCK_MODEL,
+      temperature: 0,
+      messages: [{ role: "user", content: "hi" }],
+    });
+
+    expect(meteredPayloads()[0]).toMatchObject({
+      temperature: 0,
+      systemFingerprint: "fp_lite",
+      modelHost: "bedrock",
+    });
+  });
+
+  it("sends the fingerprint the stream chunks report", async () => {
+    initializeWithFingerprint("fp_stream");
+
+    await chat({ ...streamedChat(), model: BEDROCK_MODEL, temperature: 0.7 });
+
+    expect(meteredPayloads()[0]).toMatchObject({
+      temperature: 0.7,
+      systemFingerprint: "fp_stream",
+      modelHost: "bedrock",
+      isStreamed: true,
+    });
+  });
+});
+
+describe("LiteLLM service tiers on the metered record", () => {
+  function initializeServedAt(serviceTier: string): void {
+    global.fetch = createProxyFetch(true, { service_tier: serviceTier });
+    expect(initialize()).toBe(true);
+  }
+
+  it("sends the tier the request asked for and the tier the response was served at", async () => {
+    initializeServedAt("default");
+
+    await chat({
+      model: MODEL,
+      service_tier: "priority",
+      messages: [{ role: "user", content: "hi" }],
+    });
+
+    expect(meteredPayloads()[0]).toMatchObject({
+      requestedServiceTier: "priority",
+      actualServiceTier: "default",
+    });
+  });
+
+  it("sends the tier the stream chunks report", async () => {
+    initializeServedAt("flex");
+
+    await chat({ ...streamedChat(), service_tier: "flex" });
+
+    expect(meteredPayloads()[0]).toMatchObject({
+      requestedServiceTier: "flex",
+      actualServiceTier: "flex",
+      isStreamed: true,
+    });
   });
 });

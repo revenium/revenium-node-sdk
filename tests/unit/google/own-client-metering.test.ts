@@ -163,8 +163,24 @@ describe("Google GenAI customer client metering", () => {
       inputTokenCount: 40,
       outputTokenCount: 8,
       subscriber: { id: "sub-tools" },
+      temperature: 0.2,
     });
     expect(googleRequests[0].body).not.toHaveProperty("usageMetadata");
+  });
+
+  it("sends a zero temperature and no model host for a Gemini API call", async () => {
+    const bodies = installRoutingFetch(routeGoogle(() => createJsonResponse(geminiReply(4, 1))));
+    const ai = await createClient();
+
+    await ai.models.generateContent({
+      model: MODEL,
+      contents: "Hello",
+      config: { temperature: 0 },
+    });
+
+    const [body] = await collectMetering(bodies);
+    expect(body).toMatchObject({ modelSource: "GOOGLE", temperature: 0 });
+    expect(body).not.toHaveProperty("modelHost");
   });
 
   it("meters a stream and an embedding on the customer's client", async () => {
@@ -222,11 +238,20 @@ describe("Google GenAI customer client metering", () => {
       location: "us-central1",
     });
 
-    await ai.models.generateContent({ model: MODEL, contents: "Hello" });
+    await ai.models.generateContent({
+      model: MODEL,
+      contents: "Hello",
+      config: { temperature: 0.6 },
+    });
 
     const [body] = await collectMetering(bodies);
     expect(googleRequests[0].url).toContain("us-central1-aiplatform.googleapis.com");
-    expect(body).toMatchObject({ modelSource: "GOOGLE_VERTEX_AI", inputTokenCount: 7 });
+    expect(body).toMatchObject({
+      modelSource: "GOOGLE_VERTEX_AI",
+      inputTokenCount: 7,
+      modelHost: "vertex",
+      temperature: 0.6,
+    });
   });
 
   it("meters a chat created with usageMetadata once per message", async () => {
@@ -301,6 +326,81 @@ describe("Google GenAI customer client metering", () => {
     expect(body).toMatchObject({ model: MODEL, inputTokenCount: 5 });
   });
 
+  it.each([
+    ["CONTINUATION", "TOKEN_LIMIT"],
+    ["MALFORMED_RESPONSE", "ERROR"],
+  ])(
+    "records a reply Google finished with %s as %s, streamed or not, without an unknown finish reason warning",
+    async (finishReason, stopReason) => {
+      const reply = geminiReply(20, 8);
+      const finishedReply = { ...reply, candidates: [{ ...reply.candidates[0], finishReason }] };
+      const bodies = installRoutingFetch(
+        routeGoogle((url) =>
+          url.includes(":streamGenerateContent")
+            ? createSseResponse([finishedReply])
+            : createJsonResponse(finishedReply),
+        ),
+      );
+      const ai = await createClient();
+      const warnings: string[] = [];
+      const manager = await import("../../../src/_core/config/manager");
+      manager.setLogger({
+        debug: () => undefined,
+        info: () => undefined,
+        warn: (message: string) => {
+          warnings.push(message);
+        },
+        error: () => undefined,
+      });
+
+      await ai.models.generateContent({ model: MODEL, contents: "Hello" });
+      await drain(await ai.models.generateContentStream({ model: MODEL, contents: "Hello" }));
+
+      await collectMetering(bodies, 2);
+      expect(bodies).toHaveLength(2);
+      expect(bodies).toEqual(
+        expect.arrayContaining([
+          expect.objectContaining({ isStreamed: false, stopReason, outputTokenCount: 8 }),
+          expect.objectContaining({ isStreamed: true, stopReason, outputTokenCount: 8 }),
+        ]),
+      );
+      expect(warnings).not.toContain("Unknown Google finish reason, mapping to default");
+    },
+  );
+
+  it.each([
+    ["the SDK resumes it automatically", true, undefined, "END"],
+    ["automatic continuation is turned off", true, false, "TOKEN_LIMIT"],
+    ["the SDK cannot resume it automatically", false, undefined, "TOKEN_LIMIT"],
+  ])(
+    "records a non-streamed CONTINUATION reply carrying a continuation token when %s",
+    async (_scenario, sdkResumesReplies, automaticContinuation, stopReason) => {
+      const { Models } = await import("@google/genai");
+      const reply = geminiReply(20, 8);
+      const continuedReply = {
+        ...reply,
+        candidates: [
+          { ...reply.candidates[0], finishReason: "CONTINUATION", continuationToken: "next-hop" },
+        ],
+      };
+      const modelsPrototype = Models.prototype as unknown as Record<string, unknown>;
+      modelsPrototype.generateContentInternal = async () => continuedReply;
+      if (sdkResumesReplies) {
+        modelsPrototype.generateContentWithContinuation = async () => continuedReply;
+      }
+      const bodies = installRoutingFetch(routeGoogle(() => createJsonResponse(reply)));
+      const ai = await createClient();
+      const config: Record<string, unknown> = { automaticContinuation };
+
+      await ai.models.generateContent({ model: MODEL, contents: "Hello", config });
+
+      await collectMetering(bodies);
+      expect(bodies).toEqual([
+        expect.objectContaining({ isStreamed: false, stopReason, outputTokenCount: 8 }),
+      ]);
+    },
+  );
+
   it("records a Google failure on the customer's client as one error with zero tokens and rethrows it", async () => {
     const bodies = installRoutingFetch(
       routeGoogle(() =>
@@ -322,10 +422,13 @@ describe("Google GenAI customer client metering", () => {
   });
 
   it("refuses a call on the customer's client under a breached BLOCK cost control before Google is called", async () => {
+    const manager = await import("../../../src/_core/config/manager");
+    manager.setConfig(createReveniumConfig({ capturePrompts: true, reveniumTeamId: "team-1" }));
     const bodies = installRoutingFetch(routeGoogle(() => createJsonResponse(geminiReply(5, 1))));
     const ai = await createClient();
     const { setRules, emptyEnforcementSnapshot } =
       await import("../../../src/_core/enforcement/cache");
+    const { ruleScopeOf } = await import("../../../src/_core/enforcement/engine");
     const { CostLimitExceeded } = await import("../../../src/_core/resilience/error-handler");
     const breachedBlockRule: EnforcementRule = {
       ruleId: 7,
@@ -337,7 +440,10 @@ describe("Google GenAI customer client metering", () => {
       shadowMode: false,
       filters: [],
     };
-    setRules({ ...emptyEnforcementSnapshot(), rules: [breachedBlockRule] });
+    setRules(ruleScopeOf(manager.getConfig())!.key, {
+      ...emptyEnforcementSnapshot(),
+      rules: [breachedBlockRule],
+    });
 
     await expect(
       ai.models.generateContent({ model: MODEL, contents: "Hello" }),

@@ -32,7 +32,13 @@ export {
   trackGoogleUsageAsync,
 } from "../utils.js";
 
-export type { ReveniumConfig, UsageMetadata, Logger, Config } from "../../_core/types/index.js";
+export type {
+  ReveniumConfig,
+  UsageMetadata,
+  Logger,
+  Config,
+  PriorityTier,
+} from "../../_core/types/index.js";
 
 export type {
   ToolContext,

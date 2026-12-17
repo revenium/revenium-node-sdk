@@ -56,6 +56,16 @@ export function sanitizeCredentials(text: string): string {
     { regex: /sk-proj-[a-zA-Z0-9_-]{48,}/g, replacement: "sk-proj-***REDACTED***" },
     { regex: /sk-ant-[a-zA-Z0-9_-]{20,}/g, replacement: "sk-ant-***REDACTED***" },
     { regex: /sk-[a-zA-Z0-9_-]{20,}/g, replacement: "sk-***REDACTED***" },
+    { regex: /xai-[a-zA-Z0-9]{20,}/g, replacement: "xai-***REDACTED***" },
+    { regex: /AIza[a-zA-Z0-9_-]{35}/g, replacement: "AIza***REDACTED***" },
+    {
+      regex: /\b(hak|rev_[mrs]k)_[a-zA-Z0-9]+_[a-zA-Z0-9]{16,}/g,
+      replacement: "$1_***REDACTED***",
+    },
+    {
+      regex: /\b[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}:[0-9a-f]{32}\b/gi,
+      replacement: "***REDACTED_FAL_KEY***",
+    },
     { regex: /AKIA[A-Z0-9]{16}/g, replacement: "AKIA***REDACTED***" },
     { regex: /ghp_[a-zA-Z0-9]{36,}/g, replacement: "ghp_***REDACTED***" },
     { regex: /ghs_[a-zA-Z0-9]{36,}/g, replacement: "ghs_***REDACTED***" },

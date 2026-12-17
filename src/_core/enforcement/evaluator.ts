@@ -1,13 +1,14 @@
+import { resolveConfig, runWithCallConfig } from "../config/call-config.js";
 import { getLogger } from "../config/manager.js";
+import {
+  mergeAgenticJobFields,
+  resolveAgenticJobFieldsSilently,
+  subscriberWithCredentialAliasSilently,
+} from "../metadata/metadata-builder.js";
 import { CostLimitExceeded } from "../resilience/error-handler.js";
 import type { UsageMetadata } from "../types/index.js";
-import {
-  CachedEnforcementRule,
-  CachedEnforcementSnapshot,
-  EnforcementRule,
-  getSnapshot,
-} from "./cache.js";
-import { waitForInitialRules } from "./engine.js";
+import { CachedEnforcementRule, CachedEnforcementSnapshot, EnforcementRule } from "./cache.js";
+import { rulesSnapshotForCall, waitForInitialRules } from "./engine.js";
 import { ruleCovers, ruleCoversBeyondDepartment } from "./filters.js";
 import { normalizeIdentityKey } from "./identity.js";
 import { costLimitContext, enforceMeteringBlock } from "./metering-blocks.js";
@@ -22,6 +23,7 @@ export interface EnforcementCriteria {
   taskType?: string;
   organizationName?: string;
   credential?: string;
+  agenticJobType?: string;
 }
 
 // Department-block rows are keyed by the normalized identity, while
@@ -118,7 +120,7 @@ function enforceDepartmentBlock(
 }
 
 function enforceCachedRules(criteria: EnforcementCriteria): void {
-  const snapshot = getSnapshot();
+  const snapshot = rulesSnapshotForCall();
   if (snapshot.rules.length === 0) return;
 
   const keys = callerKeys(criteria);
@@ -144,8 +146,15 @@ export function buildEnforcementCriteria(
   metadata: UsageMetadata | undefined,
   model: string | undefined,
   provider: string,
+  meteredJobFields: Pick<UsageMetadata, "agenticJobType"> = mergeAgenticJobFields(
+    metadata,
+    resolveAgenticJobFieldsSilently(metadata),
+  ),
 ): EnforcementCriteria {
-  const credential = metadata?.subscriber?.credential;
+  const credential = subscriberWithCredentialAliasSilently(
+    metadata?.subscriber,
+    metadata,
+  )?.credential;
   return {
     subscriberId: metadata?.subscriber?.id,
     subscriberEmail: metadata?.subscriber?.email,
@@ -156,10 +165,13 @@ export function buildEnforcementCriteria(
     taskType: metadata?.taskType,
     organizationName: metadata?.organizationName || metadata?.organizationId,
     credential: credential?.name ?? credential?.value,
+    agenticJobType: meteredJobFields.agenticJobType,
   };
 }
 
-export async function enforceCostControls(criteria: EnforcementCriteria): Promise<void> {
-  await waitForInitialRules();
-  enforcePreCallRules(criteria);
+export function enforceCostControls(criteria: EnforcementCriteria): Promise<void> {
+  return runWithCallConfig(resolveConfig(), async () => {
+    await waitForInitialRules();
+    enforcePreCallRules(criteria);
+  });
 }

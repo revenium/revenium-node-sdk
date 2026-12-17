@@ -2,8 +2,9 @@ import { GoogleGenAI } from "@google/genai";
 import { GoogleAuth } from "google-auth-library";
 import { loadEnvFiles } from "../../_core/config/loader.js";
 import { getConfig, getLogger } from "../../_core/config/manager.js";
+import { PROVIDER_LABELS } from "../../_core/constants.js";
 import { runWithCallConfig } from "../../_core/config/call-config.js";
-import { getErrorMessage } from "../../_core/resilience/error-handler.js";
+import { getErrorMessage, ProviderHttpError } from "../../_core/resilience/error-handler.js";
 import {
   enforceCostControls,
   type EnforcementCriteria,
@@ -12,14 +13,17 @@ import { sendToRevenium } from "../../_core/metering/api-client.js";
 import {
   buildImagePayload,
   buildVideoPayload,
+  VideoFailure,
   VideoPayloadExtra,
 } from "../../_core/metering/payload-builder.js";
 import {
   ImageOperationSubtype,
   VideoOperationSubtype,
 } from "../../_core/metering/operation-subtype.js";
+import { readPriorityTier } from "../../_core/metering/provider-call-fields.js";
 import { ReveniumPayload, UsageMetadata } from "../../_core/types/index.js";
 import { printUsageSummary } from "../../_core/prompt/summary-printer.js";
+import { withProviderError } from "../../_core/metadata/metadata-builder.js";
 import { ensureGoogleConfig } from "../config.js";
 import {
   GoogleUsageMetadata,
@@ -41,15 +45,18 @@ import {
   mapGoogleUsageMetadata,
   mapAspectRatioToResolution,
   buildGoogleEmbeddingResponse,
-  withGoogleErrorReason,
   buildGoogleEnforcementCriteria,
-  GOOGLE_PROVIDER,
 } from "../utils.js";
 import { resolveUpscaleDurationSeconds } from "./video-duration.js";
 
 const MIDDLEWARE_SOURCE = "revenium-google-node";
 
 const RETRYABLE_POLL_STATUSES = new Set([408, 425, 429, 500, 502, 503, 504]);
+
+async function vertexHttpError(label: string, response: Response): Promise<ProviderHttpError> {
+  const errorText = await response.text();
+  return new ProviderHttpError(`${label}: ${response.status} - ${errorText}`, response.status);
+}
 
 const vertexAuthByCredentials = new Map<string, GoogleAuth>();
 const vertexClientByTarget = new Map<string, GoogleGenAI>();
@@ -109,9 +116,18 @@ function resolveVertexLocation(location?: string): string {
   return "us-central1";
 }
 
+type VideoOperationFailure = {
+  ok: false;
+  operationName?: string;
+  error: unknown;
+  failure: VideoFailure;
+};
+
 type VideoOperationOutcome =
   | { ok: true; operationName?: string; samples: any[] }
-  | { ok: false; operationName?: string; error: unknown };
+  | VideoOperationFailure;
+
+type MeteredVideoExtra = Omit<VideoPayloadExtra, "failure">;
 
 function extractVideoSamples(result: any): any[] {
   return result.videos ?? result.generatedSamples ?? result.predictions ?? [];
@@ -194,8 +210,7 @@ export class VertexAIService {
     usageMetadata: GoogleUsageMetadata | undefined,
     error: unknown,
   ): UsageMetadata | undefined {
-    const mapped = mapGoogleUsageMetadata(usageMetadata);
-    return error === undefined ? mapped : withGoogleErrorReason(mapped, error);
+    return withProviderError(mapGoogleUsageMetadata(usageMetadata), error);
   }
 
   private meterImage(
@@ -214,11 +229,15 @@ export class VertexAIService {
         request,
         startTime,
         Date.now() - startTime,
-        GOOGLE_PROVIDER,
+        PROVIDER_LABELS.GOOGLE,
         "GOOGLE_VERTEX_AI",
         MIDDLEWARE_SOURCE,
         this.resolveUsageMetadata(usageMetadata, error),
-        { failed: error !== undefined, region: this.location },
+        {
+          failed: error !== undefined,
+          region: this.location,
+          priorityTier: readPriorityTier(usageMetadata?.priorityTier),
+        },
       ),
       `Image ${subtype}`,
       enforcementScope,
@@ -229,10 +248,10 @@ export class VertexAIService {
     subtype: VideoOperationSubtype,
     model: string,
     startTime: number,
-    extra: Omit<VideoPayloadExtra, "failed">,
+    extra: MeteredVideoExtra,
     usageMetadata: GoogleUsageMetadata | undefined,
     enforcementScope: EnforcementCriteria,
-    error?: unknown,
+    failure?: VideoOperationFailure,
   ): void {
     this.dispatch(
       buildVideoPayload(
@@ -240,15 +259,35 @@ export class VertexAIService {
         { model },
         startTime,
         Date.now() - startTime,
-        GOOGLE_PROVIDER,
+        PROVIDER_LABELS.GOOGLE,
         "GOOGLE_VERTEX_AI",
         MIDDLEWARE_SOURCE,
-        this.resolveUsageMetadata(usageMetadata, error),
-        { ...extra, failed: error !== undefined },
+        this.resolveUsageMetadata(usageMetadata, failure?.error),
+        {
+          ...extra,
+          priorityTier: readPriorityTier(usageMetadata?.priorityTier),
+          failure: failure?.failure,
+        },
       ),
       `Video ${subtype}`,
       enforcementScope,
     );
+  }
+
+  private toGenerationVideoExtra(
+    request: IVideoGenerationRequest | IVideoExtendRequest,
+    asyncJobId?: string,
+  ): MeteredVideoExtra {
+    return {
+      videoDurationSeconds: request.duration,
+      requestedDurationSeconds: request.duration,
+      resolution: request.resolution,
+      aspectRatio: request.aspectRatio,
+      quality: request.quality,
+      frameRate: request.frameRate,
+      region: this.location,
+      asyncJobId,
+    };
   }
 
   private async awaitVideoOperation(params: {
@@ -271,8 +310,7 @@ export class VertexAIService {
       });
 
       if (!initResponse.ok) {
-        const errorText = await initResponse.text();
-        throw new Error(`${params.initErrorLabel}: ${initResponse.status} - ${errorText}`);
+        throw await vertexHttpError(params.initErrorLabel, initResponse);
       }
 
       const initData: any = await initResponse.json();
@@ -292,10 +330,7 @@ export class VertexAIService {
         });
         if (!pollResponse.ok) {
           if (RETRYABLE_POLL_STATUSES.has(pollResponse.status)) continue;
-          const errorText = await pollResponse.text();
-          throw new Error(
-            `${params.operationLabel} poll failed: ${pollResponse.status} - ${errorText}`,
-          );
+          throw await vertexHttpError(`${params.operationLabel} poll failed`, pollResponse);
         }
 
         const pollData: any = await pollResponse.json();
@@ -303,15 +338,22 @@ export class VertexAIService {
 
         const result = pollData.response ?? pollData;
         const samples = extractVideoSamples(result);
-        const failure = describeVideoOperationFailure(pollData, result, samples);
-        if (failure) throw new Error(failure);
+        const failureReason = describeVideoOperationFailure(pollData, result, samples);
+        if (failureReason) {
+          return { ok: false, operationName, error: new Error(failureReason), failure: "FAILED" };
+        }
 
         return { ok: true, operationName, samples };
       }
 
-      throw new Error(`${params.operationLabel} timed out after ${params.timeout}ms`);
+      return {
+        ok: false,
+        operationName,
+        error: new Error(`${params.operationLabel} timed out after ${params.timeout}ms`),
+        failure: "PARTIAL_TIMEOUT",
+      };
     } catch (error) {
-      return { ok: false, operationName, error };
+      return { ok: false, operationName, error, failure: operationName ? "UNCONFIRMED" : "FAILED" };
     }
   }
 
@@ -424,8 +466,7 @@ export class VertexAIService {
         });
 
         if (!response.ok) {
-          const errorText = await response.text();
-          throw new Error(`Vertex AI Image API error: ${response.status} - ${errorText}`);
+          throw await vertexHttpError("Vertex AI Image API error", response);
         }
 
         data = await response.json();
@@ -515,8 +556,7 @@ export class VertexAIService {
         });
 
         if (!response.ok) {
-          const errorText = await response.text();
-          throw new Error(`Vertex AI Image Edit API error: ${response.status} - ${errorText}`);
+          throw await vertexHttpError("Vertex AI Image Edit API error", response);
         }
 
         data = await response.json();
@@ -591,8 +631,7 @@ export class VertexAIService {
         });
 
         if (!response.ok) {
-          const errorText = await response.text();
-          throw new Error(`Vertex AI Image Upscale API error: ${response.status} - ${errorText}`);
+          throw await vertexHttpError("Vertex AI Image Upscale API error", response);
         }
 
         data = await response.json();
@@ -665,15 +704,7 @@ export class VertexAIService {
         operationLabel: "Video generation",
       });
 
-      const videoExtra = {
-        videoDurationSeconds: request.duration,
-        resolution: request.resolution,
-        aspectRatio: request.aspectRatio,
-        quality: request.quality,
-        frameRate: request.frameRate,
-        region: this.location,
-        asyncJobId: operation.operationName,
-      };
+      const videoExtra = this.toGenerationVideoExtra(request, operation.operationName);
 
       if (!operation.ok) {
         this.meterVideo(
@@ -683,7 +714,7 @@ export class VertexAIService {
           videoExtra,
           usageMetadata,
           enforcementScope,
-          operation.error,
+          operation,
         );
         throw operation.error;
       }
@@ -751,15 +782,7 @@ export class VertexAIService {
         operationLabel: "Video extension",
       });
 
-      const videoExtra = {
-        videoDurationSeconds: request.duration,
-        resolution: request.resolution,
-        aspectRatio: request.aspectRatio,
-        quality: request.quality,
-        frameRate: request.frameRate,
-        region: this.location,
-        asyncJobId: operation.operationName,
-      };
+      const videoExtra = this.toGenerationVideoExtra(request, operation.operationName);
 
       if (!operation.ok) {
         this.meterVideo(
@@ -769,7 +792,7 @@ export class VertexAIService {
           videoExtra,
           usageMetadata,
           enforcementScope,
-          operation.error,
+          operation,
         );
         throw operation.error;
       }
@@ -846,7 +869,7 @@ export class VertexAIService {
           videoExtra,
           usageMetadata,
           enforcementScope,
-          operation.error,
+          operation,
         );
         throw operation.error;
       }

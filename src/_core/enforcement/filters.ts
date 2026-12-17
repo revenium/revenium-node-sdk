@@ -4,7 +4,7 @@
 // and an empty IN list constrain nothing on both sides.
 
 import type { EnforcementCriteria } from "./evaluator.js";
-import { normalizeIdentityKey } from "./identity.js";
+import { normalizeIdentityKey, readableText } from "./identity.js";
 
 export interface EnforcementFilter {
   dimension: string;
@@ -62,25 +62,25 @@ function comparing(
   return (criteria, operator, expected) => compare(read(criteria), operator, expected);
 }
 
-function compareProvider(
-  criteria: EnforcementCriteria,
+function compareIgnoringCase(
+  actual: string | null | undefined,
   operator: string,
   expected: string,
 ): boolean {
-  return compare(criteria.provider?.toLowerCase(), operator, expected.toLowerCase());
+  return compare(actual?.toLowerCase(), operator, expected.toLowerCase());
 }
 
-// Callers reach this through untyped metadata, so an identity that is not a
-// string has to fall through rather than reach a string method and throw.
-function readableIdentity(identity: string | undefined): string | null {
-  return typeof identity === "string" && identity.trim() !== "" ? identity : null;
+function comparingIgnoringCase(
+  read: (criteria: EnforcementCriteria) => string | null | undefined,
+): DimensionComparator {
+  return (criteria, operator, expected) => compareIgnoringCase(read(criteria), operator, expected);
 }
 
 function subscriberValue(criteria: EnforcementCriteria): SubscriberValue | null {
-  const email = readableIdentity(criteria.subscriberEmail);
+  const email = readableText(criteria.subscriberEmail);
   if (email) return { value: email, fromEmail: true };
 
-  const id = readableIdentity(criteria.subscriberId);
+  const id = readableText(criteria.subscriberId);
   return id ? { value: id, fromEmail: false } : null;
 }
 
@@ -96,7 +96,7 @@ function compareSubscriber(
   if (operator === "IS" || operator === "IS_NOT") {
     return compare(normalizeIdentityKey(actual.value), operator, normalizeIdentityKey(expected));
   }
-  return compare(actual.value.toLowerCase(), operator, expected.toLowerCase());
+  return compareIgnoringCase(actual.value, operator, expected);
 }
 
 const COMPARATORS: ReadonlyMap<string, DimensionComparator> = new Map([
@@ -106,7 +106,8 @@ const COMPARATORS: ReadonlyMap<string, DimensionComparator> = new Map([
   ["TASK_TYPE", comparing((criteria) => criteria.taskType)],
   ["ORGANIZATION", comparing((criteria) => criteria.organizationName)],
   ["CREDENTIAL", comparing((criteria) => criteria.credential)],
-  ["PROVIDER", compareProvider],
+  ["PROVIDER", comparingIgnoringCase((criteria) => criteria.provider)],
+  ["JOB_TYPE", comparingIgnoringCase((criteria) => readableText(criteria.agenticJobType))],
   ["SUBSCRIBER", compareSubscriber],
 ]);
 

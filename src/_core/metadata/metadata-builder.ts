@@ -1,7 +1,18 @@
-import { UsageMetadata } from "../types/index.js";
+import { SKIP_REASONS, Subscriber, UsageMetadata } from "../types/index.js";
 import { getJobContext } from "../jobs/job-context.js";
 import { ENV_VARS } from "../constants.js";
 import { getLogger } from "../config/manager.js";
+import { resolveConfig } from "../config/call-config.js";
+import { getCredentialAlias } from "./trace-fields.js";
+import { readableText } from "../enforcement/identity.js";
+import { truncateString } from "../prompt/extraction.js";
+import {
+  getErrorMessage,
+  getErrorStatus,
+  isAbortError,
+  isHttpStatusCode,
+  type SdkAbortError,
+} from "../resilience/error-handler.js";
 
 interface MetadataFieldConfig {
   source: keyof UsageMetadata;
@@ -9,15 +20,112 @@ interface MetadataFieldConfig {
   transform?: (value: unknown) => unknown;
 }
 
+interface MetadataFieldRule {
+  accepts: (value: unknown) => boolean;
+  description: string;
+}
+
+const MAX_ERROR_REASON_LENGTH = 255;
+const BACKEND_SQUAD_COLUMN_MAX_LENGTH = 256;
+const BACKEND_AGENT_VERSION_COLUMN_MAX_LENGTH = 64;
+const BACKEND_CREDENTIAL_NAME_COLUMN_MAX_LENGTH = 255;
+
+const ERROR_CODE_RULE: MetadataFieldRule = {
+  accepts: isHttpStatusCode,
+  description: "an integer between 100 and 599",
+};
+
+const BILLING_SKIPPED_RULE: MetadataFieldRule = {
+  accepts: (value) => typeof value === "boolean",
+  description: "a boolean",
+};
+
+export const SERVICE_TIER_RULE: MetadataFieldRule = {
+  accepts: (value) => typeof value === "string" && value !== "",
+  description: "a non-empty string",
+};
+
+function boundedStringRule(maxLength: number): MetadataFieldRule {
+  return {
+    accepts: (value) => typeof value === "string" && value !== "" && value.length <= maxLength,
+    description: `a non-empty string of at most ${maxLength} characters`,
+  };
+}
+
+const SQUAD_FIELD_RULE = boundedStringRule(BACKEND_SQUAD_COLUMN_MAX_LENGTH);
+const AGENT_VERSION_RULE = boundedStringRule(BACKEND_AGENT_VERSION_COLUMN_MAX_LENGTH);
+const CREDENTIAL_ALIAS_RULE = boundedStringRule(BACKEND_CREDENTIAL_NAME_COLUMN_MAX_LENGTH);
+
+const SKIP_REASON_RULE: MetadataFieldRule = {
+  accepts: (value) => (SKIP_REASONS as readonly unknown[]).includes(value),
+  description: `one of ${SKIP_REASONS.join(", ")}`,
+};
+
+function acceptOrDrop(field: string, rule: MetadataFieldRule, value: unknown): unknown {
+  if (rule.accepts(value)) return value;
+  getLogger().warn(`${field} is not ${rule.description}. Dropping it.`, { field });
+  return undefined;
+}
+
+const CALL_OUTCOME_FIELD_MAP: MetadataFieldConfig[] = [
+  {
+    source: "errorReason",
+    transform: (value) =>
+      typeof value === "string" && value.trim()
+        ? truncateString(value, MAX_ERROR_REASON_LENGTH).value
+        : undefined,
+  },
+  {
+    source: "errorCode",
+    transform: (value) => acceptOrDrop("errorCode", ERROR_CODE_RULE, value),
+  },
+  {
+    source: "billingSkipped",
+    transform: (value) => acceptOrDrop("billingSkipped", BILLING_SKIPPED_RULE, value),
+  },
+  {
+    source: "skipReason",
+    transform: (value) => acceptOrDrop("skipReason", SKIP_REASON_RULE, value),
+  },
+];
+
+const SERVICE_TIER_FIELD_MAP: MetadataFieldConfig[] = [
+  {
+    source: "requestedServiceTier",
+    transform: (value) => acceptOrDrop("requestedServiceTier", SERVICE_TIER_RULE, value),
+  },
+  {
+    source: "actualServiceTier",
+    transform: (value) => acceptOrDrop("actualServiceTier", SERVICE_TIER_RULE, value),
+  },
+];
+
+const MULTI_AGENT_FIELD_MAP: MetadataFieldConfig[] = [
+  {
+    source: "squadId",
+    transform: (value) => acceptOrDrop("squadId", SQUAD_FIELD_RULE, value),
+  },
+  {
+    source: "squadName",
+    transform: (value) => acceptOrDrop("squadName", SQUAD_FIELD_RULE, value),
+  },
+  {
+    source: "squadRole",
+    transform: (value) => acceptOrDrop("squadRole", SQUAD_FIELD_RULE, value),
+  },
+  {
+    source: "agentVersion",
+    transform: (value) => acceptOrDrop("agentVersion", AGENT_VERSION_RULE, value),
+  },
+];
+
 const METADATA_FIELD_MAP: MetadataFieldConfig[] = [
   { source: "traceId" },
   { source: "taskType" },
   { source: "agent" },
-  { source: "organizationId" },
+  ...MULTI_AGENT_FIELD_MAP,
   { source: "organizationName" },
-  { source: "productId" },
   { source: "productName" },
-  { source: "subscriber" },
   { source: "subscriptionId" },
   {
     source: "responseQualityScore",
@@ -39,11 +147,12 @@ const METADATA_FIELD_MAP: MetadataFieldConfig[] = [
   { source: "traceName" },
   { source: "ticketId" },
   { source: "operationSubtype" },
-  { source: "errorReason" },
-  { source: "credentialAlias" },
+  ...CALL_OUTCOME_FIELD_MAP,
   { source: "mediationLatency" },
   { source: "systemFingerprint" },
   { source: "temperature" },
+  { source: "modelHost" },
+  ...SERVICE_TIER_FIELD_MAP,
   { source: "idempotencyKey" },
 ];
 
@@ -65,24 +174,25 @@ const SKILL_FIELD_MAX_LENGTHS: Record<string, number> = {
   skillInvocationTrigger: 32, // mirrors the backend skill invocation trigger column limit
 };
 
-interface PromptContextRule {
-  accepts: (value: unknown) => boolean;
-  description: string;
-}
-
 interface PromptContextField {
   aliases: (keyof UsageMetadata)[];
-  rule: PromptContextRule;
+  rule: MetadataFieldRule;
 }
 
 const IDENTIFIER_CHARACTERS = "A-Za-z0-9_-";
 const QUALIFIED_IDENTIFIER_CHARACTERS = "A-Za-z0-9._:-";
+const SLUG_CHARACTERS = "A-Za-z0-9._-";
 const PROMPT_TAG_MAX_LENGTH = 16;
+const INFERENCE_GEO_MAX_LENGTH = 16;
 const PROMPT_ID_MAX_LENGTH = 64;
 const PROMPT_ORIGIN_MAX_LENGTH = 128;
 const PROMPT_LENGTH_MAX = 2_147_483_647;
+const CCR_SESSION_ID_MAX_LENGTH = 128;
+const CALL_SURFACE_MAX_LENGTH = 64;
+const CODING_ASSISTANT_LABEL_MAX_LENGTH = 100;
+const SUBSCRIBER_EMAIL_SOURCE_MAX_LENGTH = 20;
 
-function tokenRule(characters: string, maxLength: number): PromptContextRule {
+function tokenRule(characters: string, maxLength: number): MetadataFieldRule {
   const pattern = new RegExp(`^[${characters}]{1,${maxLength}}$`);
   return {
     accepts: (value) => typeof value === "string" && pattern.test(value),
@@ -91,10 +201,16 @@ function tokenRule(characters: string, maxLength: number): PromptContextRule {
 }
 
 const PROMPT_TAG_RULE = tokenRule(IDENTIFIER_CHARACTERS, PROMPT_TAG_MAX_LENGTH);
+export const INFERENCE_GEO_RULE = tokenRule(IDENTIFIER_CHARACTERS, INFERENCE_GEO_MAX_LENGTH);
 const PROMPT_ID_RULE = tokenRule(IDENTIFIER_CHARACTERS, PROMPT_ID_MAX_LENGTH);
 const PROMPT_ORIGIN_RULE = tokenRule(QUALIFIED_IDENTIFIER_CHARACTERS, PROMPT_ORIGIN_MAX_LENGTH);
 
-const PROMPT_LENGTH_RULE: PromptContextRule = {
+const CCR_SESSION_ID_RULE = tokenRule(IDENTIFIER_CHARACTERS, CCR_SESSION_ID_MAX_LENGTH);
+const CALL_SURFACE_RULE = tokenRule(SLUG_CHARACTERS, CALL_SURFACE_MAX_LENGTH);
+const CODING_ASSISTANT_LABEL_RULE = boundedStringRule(CODING_ASSISTANT_LABEL_MAX_LENGTH);
+const SUBSCRIBER_EMAIL_SOURCE_RULE = boundedStringRule(SUBSCRIBER_EMAIL_SOURCE_MAX_LENGTH);
+
+const PROMPT_LENGTH_RULE: MetadataFieldRule = {
   accepts: (value) =>
     typeof value === "number" &&
     Number.isInteger(value) &&
@@ -109,7 +225,23 @@ const PROMPT_CONTEXT_FIELDS: Record<string, PromptContextField> = {
   promptLength: { aliases: ["promptLength", "prompt_length"], rule: PROMPT_LENGTH_RULE },
   querySource: { aliases: ["querySource", "query_source"], rule: PROMPT_ORIGIN_RULE },
   speed: { aliases: ["speed"], rule: PROMPT_TAG_RULE },
+  inferenceGeo: { aliases: ["inferenceGeo"], rule: INFERENCE_GEO_RULE },
   subagentType: { aliases: ["subagentType", "subagent_type"], rule: PROMPT_ORIGIN_RULE },
+  ccrSessionId: { aliases: ["ccrSessionId", "ccr_session_id"], rule: CCR_SESSION_ID_RULE },
+  clientSurface: { aliases: ["clientSurface", "client_surface"], rule: CALL_SURFACE_RULE },
+  codingAssistantAccountUuid: {
+    aliases: ["codingAssistantAccountUuid", "coding_assistant_account_uuid"],
+    rule: CODING_ASSISTANT_LABEL_RULE,
+  },
+  entrypoint: { aliases: ["entrypoint"], rule: CALL_SURFACE_RULE },
+  subscriptionTier: {
+    aliases: ["subscriptionTier", "subscription_tier"],
+    rule: CODING_ASSISTANT_LABEL_RULE,
+  },
+  subscriberEmailSource: {
+    aliases: ["subscriberEmailSource", "subscriber_email_source"],
+    rule: SUBSCRIBER_EMAIL_SOURCE_RULE,
+  },
 };
 
 function truncateToLimit(value: unknown, maxLength: number): unknown {
@@ -128,7 +260,13 @@ type AgenticJobFields = Partial<Pick<UsageMetadata, keyof typeof AGENTIC_JOB_ENV
 
 const AGENTIC_JOB_FIELDS = Object.keys(AGENTIC_JOB_ENV_VARS) as (keyof AgenticJobFields)[];
 
-const AGENTIC_JOB_ID_PATTERN = /^(?!types$|conversion-funnel$)[a-zA-Z0-9][a-zA-Z0-9._-]{0,254}$/;
+const AGENTIC_JOB_ID_MAX_LENGTH = 255;
+
+const AGENTIC_JOB_ID_PATTERN = new RegExp(
+  `^(?!types$|conversion-funnel$)[a-zA-Z0-9][a-zA-Z0-9._-]{0,${AGENTIC_JOB_ID_MAX_LENGTH - 1}}$`,
+);
+
+type AgenticJobSource = typeof ENV_VARS.AGENTIC_JOB_ID | "job context" | "usage metadata";
 
 function getJobFieldsFromEnv(): AgenticJobFields {
   const result: AgenticJobFields = {};
@@ -141,13 +279,21 @@ function getJobFieldsFromEnv(): AgenticJobFields {
   return result;
 }
 
-export function normalizeAgenticJobId(agenticJobId?: string): string | undefined {
+function isAcceptedAgenticJobId(agenticJobId: string): boolean {
+  return AGENTIC_JOB_ID_PATTERN.test(agenticJobId);
+}
+
+export function normalizeAgenticJobId(
+  agenticJobId: string | undefined,
+  source: AgenticJobSource,
+): string | undefined {
   if (!agenticJobId) return undefined;
 
-  if (!AGENTIC_JOB_ID_PATTERN.test(agenticJobId)) {
-    getLogger().warn("agentic_job_id is not in the accepted format. Dropping it.", {
-      length: agenticJobId.length,
-    });
+  if (!isAcceptedAgenticJobId(agenticJobId)) {
+    getLogger().warn(
+      `agenticJobId is not a string matching ${AGENTIC_JOB_ID_PATTERN.source}. Dropping it.`,
+      { agenticJobId: String(agenticJobId).slice(0, AGENTIC_JOB_ID_MAX_LENGTH), source },
+    );
     return undefined;
   }
 
@@ -165,18 +311,47 @@ function pickAgenticJobFields(source: AgenticJobFields): AgenticJobFields {
   return fields;
 }
 
-export function resolveAgenticJobFields(usageMetadata?: UsageMetadata): AgenticJobFields {
-  const sources = [getJobFieldsFromEnv(), getJobContext(), usageMetadata ?? {}];
+function collectAgenticJobFields(
+  usageMetadata: UsageMetadata | undefined,
+  acceptsJobId: (agenticJobId: string, source: AgenticJobSource) => boolean,
+): AgenticJobFields {
+  const sources: [AgenticJobSource, AgenticJobFields][] = [
+    [ENV_VARS.AGENTIC_JOB_ID, getJobFieldsFromEnv()],
+    ["job context", getJobContext()],
+    ["usage metadata", usageMetadata ?? {}],
+  ];
+  const candidates = sources.map(([source, sourceFields]) => {
+    const fields = pickAgenticJobFields(sourceFields);
+    const hasRejectedId =
+      fields.agenticJobId !== undefined && !acceptsJobId(fields.agenticJobId, source);
+    return { fields, hasRejectedId };
+  });
+  const hasAcceptedId = candidates.some(
+    ({ fields, hasRejectedId }) => fields.agenticJobId && !hasRejectedId,
+  );
   const resolved: AgenticJobFields = {};
 
-  for (const source of sources) {
-    const fields = pickAgenticJobFields(source);
-    if (fields.agenticJobId && !normalizeAgenticJobId(fields.agenticJobId)) continue;
-
-    Object.assign(resolved, fields);
+  for (const { fields, hasRejectedId } of candidates) {
+    if (!hasRejectedId) {
+      Object.assign(resolved, fields);
+    } else if (!hasAcceptedId) {
+      const { agenticJobId, ...descriptors } = fields;
+      Object.assign(resolved, descriptors);
+    }
   }
 
   return resolved;
+}
+
+export function resolveAgenticJobFields(usageMetadata?: UsageMetadata): AgenticJobFields {
+  return collectAgenticJobFields(
+    usageMetadata,
+    (agenticJobId, source) => normalizeAgenticJobId(agenticJobId, source) !== undefined,
+  );
+}
+
+export function resolveAgenticJobFieldsSilently(usageMetadata?: UsageMetadata): AgenticJobFields {
+  return collectAgenticJobFields(usageMetadata, isAcceptedAgenticJobId);
 }
 
 export function resolveSkillFields(usageMetadata?: UsageMetadata): Record<string, unknown> {
@@ -204,39 +379,130 @@ export function resolvePromptContextFields(usageMetadata?: UsageMetadata): Recor
     const alias = aliases.find((source) => usageMetadata[source] != null);
     if (!alias) continue;
 
-    const value = usageMetadata[alias];
-    if (rule.accepts(value)) {
-      result[field] = value;
-    } else {
-      getLogger().warn(`${field} is not ${rule.description}. Dropping it.`, { field });
-    }
+    const value = acceptOrDrop(field, rule, usageMetadata[alias]);
+    if (value !== undefined) result[field] = value;
   }
 
   return result;
 }
 
-export function buildMetadataFields(usageMetadata?: UsageMetadata): Record<string, unknown> {
-  const jobFields = resolveAgenticJobFields(usageMetadata);
-  const merged: UsageMetadata = { ...usageMetadata, ...jobFields };
+function withoutAgenticJobFields(usageMetadata?: UsageMetadata): UsageMetadata {
+  const otherFields: UsageMetadata = { ...usageMetadata };
+  for (const field of AGENTIC_JOB_FIELDS) delete otherFields[field];
+  return otherFields;
+}
 
-  if (!usageMetadata && !Object.keys(jobFields).length) {
-    return {};
-  }
+export function mergeAgenticJobFields(
+  usageMetadata?: UsageMetadata,
+  jobFields: AgenticJobFields = resolveAgenticJobFields(usageMetadata),
+): UsageMetadata {
+  return { ...withoutAgenticJobFields(usageMetadata), ...jobFields };
+}
 
+export function mergeCollectedMetadata(
+  submittedMetadata?: UsageMetadata,
+  collectedMetadata?: UsageMetadata,
+): UsageMetadata {
+  const collectedJobId = submittedMetadata?.agenticJobId
+    ? collectedMetadata?.agenticJobId
+    : resolveAgenticJobFieldsSilently(collectedMetadata).agenticJobId;
+  const submitted = collectedJobId ? withoutAgenticJobFields(submittedMetadata) : submittedMetadata;
+  return { ...submitted, ...collectedMetadata };
+}
+
+function resolveMappedFields(
+  fieldMap: MetadataFieldConfig[],
+  usageMetadata: UsageMetadata,
+): Record<string, unknown> {
   const result: Record<string, unknown> = {};
 
-  for (const config of METADATA_FIELD_MAP) {
-    const value = merged[config.source];
+  for (const config of fieldMap) {
+    const value = usageMetadata[config.source];
     if (value === undefined) continue;
 
-    if (config.source === "organizationId" || config.source === "productId") {
-      continue;
-    }
-
     const transformedValue = config.transform ? config.transform(value) : value;
-    const targetField = config.target || config.source;
-    result[targetField] = transformedValue;
+    if (transformedValue === undefined) continue;
+
+    result[config.target || config.source] = transformedValue;
   }
+
+  return result;
+}
+
+export function resolveCallOutcomeFields(usageMetadata?: UsageMetadata): Record<string, unknown> {
+  return usageMetadata ? resolveMappedFields(CALL_OUTCOME_FIELD_MAP, usageMetadata) : {};
+}
+
+export function resolveServiceTierFields(usageMetadata?: UsageMetadata): Record<string, unknown> {
+  return usageMetadata ? resolveMappedFields(SERVICE_TIER_FIELD_MAP, usageMetadata) : {};
+}
+
+function withConfiguredAgentVersion(usageMetadata?: UsageMetadata | null): UsageMetadata {
+  const agentVersion =
+    usageMetadata?.agentVersion ??
+    resolveConfig()?.agentVersion ??
+    (process.env[ENV_VARS.AGENT_VERSION] || undefined);
+  return { ...usageMetadata, agentVersion };
+}
+
+export function resolveMultiAgentFields(usageMetadata?: UsageMetadata): Record<string, unknown> {
+  return resolveMappedFields(MULTI_AGENT_FIELD_MAP, withConfiguredAgentVersion(usageMetadata));
+}
+
+function isSupplied(value: unknown): boolean {
+  return typeof value === "string" ? readableText(value) !== null : value != null;
+}
+
+function identifiesSubscriber(subscriber: Subscriber | undefined): boolean {
+  const credential = subscriber?.credential;
+  return [subscriber?.id, subscriber?.email, credential?.name, credential?.value].some(isSupplied);
+}
+
+function readCredentialAlias(usageMetadata: UsageMetadata | undefined): unknown {
+  const alias = usageMetadata?.credentialAlias ?? getCredentialAlias();
+  return typeof alias === "string" ? alias.trim() : alias;
+}
+
+function applyCredentialAlias(
+  subscriber: Subscriber | undefined,
+  usageMetadata: UsageMetadata | undefined,
+  acceptsAlias: (alias: unknown) => alias is string,
+): Subscriber | undefined {
+  if (identifiesSubscriber(subscriber)) return subscriber;
+
+  const alias = readCredentialAlias(usageMetadata);
+  if (!isSupplied(alias) || !acceptsAlias(alias)) return subscriber;
+
+  return { ...subscriber, credential: { ...subscriber?.credential, name: alias } };
+}
+
+export function subscriberWithCredentialAlias(
+  subscriber: Subscriber | undefined,
+  usageMetadata: UsageMetadata | undefined,
+): Subscriber | undefined {
+  return applyCredentialAlias(
+    subscriber,
+    usageMetadata,
+    (alias): alias is string =>
+      acceptOrDrop("credentialAlias", CREDENTIAL_ALIAS_RULE, alias) !== undefined,
+  );
+}
+
+export function subscriberWithCredentialAliasSilently(
+  subscriber: Subscriber | undefined,
+  usageMetadata: UsageMetadata | undefined,
+): Subscriber | undefined {
+  return applyCredentialAlias(subscriber, usageMetadata, (alias): alias is string =>
+    CREDENTIAL_ALIAS_RULE.accepts(alias),
+  );
+}
+
+export function buildMetadataFields(usageMetadata?: UsageMetadata): Record<string, unknown> {
+  const merged = mergeAgenticJobFields(withConfiguredAgentVersion(usageMetadata));
+  const result = resolveMappedFields(METADATA_FIELD_MAP, merged);
+
+  const subscriber = subscriberWithCredentialAlias(merged.subscriber, merged);
+  if (subscriber !== undefined) result.subscriber = subscriber;
 
   if (merged.organizationName || merged.organizationId) {
     result.organizationName = merged.organizationName || merged.organizationId;
@@ -300,4 +566,17 @@ export function resolveCallMetadata<T extends object>(
 ): { metadata: UsageMetadata | undefined; cleanParams: Omit<T, "usageMetadata"> } {
   const { usageMetadata, ...cleanParams } = params;
   return { metadata: explicit ?? usageMetadata, cleanParams };
+}
+
+export function withProviderError(
+  usageMetadata: UsageMetadata | undefined,
+  error: unknown,
+  sdkAbortError?: SdkAbortError,
+): UsageMetadata | undefined {
+  if (error === undefined || isAbortError(error, sdkAbortError)) return usageMetadata;
+  return {
+    ...usageMetadata,
+    errorReason: getErrorMessage(error),
+    errorCode: getErrorStatus(error) ?? usageMetadata?.errorCode,
+  };
 }

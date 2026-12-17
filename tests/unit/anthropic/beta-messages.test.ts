@@ -254,7 +254,7 @@ describe("beta.messages.create", () => {
   });
 
   it("waits for asynchronous finally cleanup before resolving", async () => {
-    installRoutingFetch(jsonResponse());
+    const bodies = installRoutingFetch(jsonResponse());
     const order: string[] = [];
 
     await createClient()
@@ -266,10 +266,13 @@ describe("beta.messages.create", () => {
 
     order.push("awaited");
     expect(order).toEqual(["cleanup", "awaited"]);
+    await waitForMetering(bodies);
+    await settle();
+    expect(bodies).toHaveLength(1);
   });
 
   it("surfaces a rejection thrown by finally cleanup", async () => {
-    installRoutingFetch(jsonResponse());
+    const bodies = installRoutingFetch(jsonResponse());
 
     await expect(
       createClient()
@@ -278,6 +281,9 @@ describe("beta.messages.create", () => {
           throw new Error("cleanup failed");
         }),
     ).rejects.toThrow("cleanup failed");
+    expect(await waitForMetering(bodies)).toMatchObject({ stopReason: "END" });
+    await settle();
+    expect(bodies).toHaveLength(1);
   });
 
   it("surfaces the provider error through finally and catch", async () => {
@@ -293,7 +299,7 @@ describe("beta.messages.create", () => {
 
     expect(status).toBe(429);
     expect(cleanup).toHaveBeenCalledTimes(1);
-    expect(await waitForMetering(bodies)).toMatchObject({ stopReason: "ERROR" });
+    expect(await waitForMetering(bodies)).toMatchObject({ stopReason: "ERROR", errorCode: 429 });
     await settle();
     expect(bodies).toHaveLength(1);
   });

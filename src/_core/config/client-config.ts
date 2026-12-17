@@ -15,28 +15,39 @@ export function applyDefined<T extends object>(base: T, overrides: Partial<T>): 
 }
 
 function inheritableBy<T extends Partial<ReveniumConfig>>(source: T, apiKey?: string): T {
-  if (!apiKey || !source.reveniumApiKey || apiKey === source.reveniumApiKey) return source;
+  if (!apiKey || apiKey === source.reveniumApiKey) return source;
+
+  const { reveniumWriteApiKey: _writeApiKey, ...withoutWriteKey } = source;
+  if (!source.reveniumApiKey) return withoutWriteKey as T;
 
   const {
     reveniumTeamId: _teamId,
     reveniumEnforcementBaseUrl: _enforcementBaseUrl,
     ...withoutOrganizationIdentity
-  } = source;
+  } = withoutWriteKey;
   return withoutOrganizationIdentity as T;
+}
+
+export function layerOnEnvironment<T extends ReveniumConfig>(config: Partial<T>): Partial<T> {
+  const environment = readReveniumEnvironment() as Partial<T>;
+  return applyDefined(inheritableBy(environment, config.reveniumApiKey), config);
 }
 
 export function withEnvironmentDefaults<T extends ReveniumConfig>(
   config: Partial<T>,
 ): ValidatedConfig<T> {
-  const environment = readReveniumEnvironment() as Partial<T>;
-  const resolved = applyDefined(inheritableBy(environment, config.reveniumApiKey), config);
+  const resolved = layerOnEnvironment(config);
   validateConfig(resolved);
   return resolved;
 }
 
-export function snapshotClientConfig<T extends ReveniumConfig>(config: T): T {
+export function layerOnProcessConfig<T extends Partial<ReveniumConfig>>(config: T): T {
   const processConfig = { ...getConfig() } as T;
-  const layered = applyDefined(inheritableBy(processConfig, config.reveniumApiKey), config);
+  return applyDefined(inheritableBy(processConfig, config.reveniumApiKey), config);
+}
+
+export function snapshotClientConfig<T extends ReveniumConfig>(config: T): T {
+  const layered = layerOnProcessConfig(config);
 
   return {
     ...layered,

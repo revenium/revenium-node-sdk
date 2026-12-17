@@ -1,6 +1,11 @@
-import { createReveniumConfig, createMockFetch, createHungFetch } from "../../helpers/fixtures";
+import {
+  createReveniumConfig,
+  createMockFetch,
+  createHungFetch,
+  useIsolatedReveniumEnvironment,
+} from "../../helpers/fixtures";
 import { ToolEventPayload } from "../../../src/_core/types/tool-metering";
-import { METERING_REQUEST_TIMEOUT_MS } from "../../../src/_core/constants";
+import { ENV_VARS, METERING_REQUEST_TIMEOUT_MS } from "../../../src/_core/constants";
 
 let sendToolEvent: typeof import("../../../src/_core/tool-metering/tool-api-client").sendToolEvent;
 let setConfig: typeof import("../../../src/_core/config/manager").setConfig;
@@ -19,6 +24,8 @@ function createToolEventPayload(overrides: Partial<ToolEventPayload> = {}): Tool
     ...overrides,
   };
 }
+
+useIsolatedReveniumEnvironment();
 
 beforeEach(async () => {
   jest.resetModules();
@@ -40,11 +47,25 @@ afterEach(() => {
 });
 
 describe("sendToolEvent", () => {
-  it("skips when config is null", async () => {
+  it("skips when no key is configured", async () => {
     const mockFetch = createMockFetch();
     global.fetch = mockFetch;
     await sendToolEvent(createToolEventPayload());
     expect(mockFetch).not.toHaveBeenCalled();
+  });
+
+  it("sends with the environment configuration without an initialized provider", async () => {
+    process.env[ENV_VARS.REVENIUM_API_KEY] = "rev_mk_metering";
+    process.env[ENV_VARS.REVENIUM_BASE_URL] = "https://api.example.test";
+    const mockFetch = createMockFetch();
+    global.fetch = mockFetch;
+
+    await sendToolEvent(createToolEventPayload());
+
+    const [url, options] = mockFetch.mock.calls[0];
+    expect(url).toContain("https://api.example.test");
+    expect(url).toContain("/meter/v2/tool/events");
+    expect(options.headers["x-api-key"]).toBe("rev_mk_metering");
   });
 
   it("sends POST with Idempotency-Key header", async () => {

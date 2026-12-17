@@ -7,6 +7,8 @@ export type {
   Subscriber,
   ReveniumPayload,
   OperationType,
+  SkipReason,
+  PriorityTier,
 } from "./_core/types/index.js";
 
 export type {
@@ -41,6 +43,28 @@ export type {
   JobOutcome,
   JobOutcomeAmendment,
   JobOutcomeRevisionEntry,
+  JobOutcomeMetric,
+  OutcomeMetricProvenance,
+  OutcomeMetricEntry,
+  PeriodFactEntry,
+  JobTypeEconomics,
+  JobTypeEconomicsResource,
+  JobTypeMetricDefinition,
+  JobTypeMetricType,
+  JobTypeMetricDirection,
+  JobTypeMetricAggregation,
+  JobTypeMetricResolution,
+  JobTypeDimensionDefinition,
+  JobTypeMonetization,
+  JobTypeMonetizationCategory,
+  JobTypeMonetizationBasis,
+  Baseline,
+  BaselineFigures,
+  BaselineResource,
+  BaselineProvenance,
+  BaselineThroughputPeriod,
+  BaselineThroughputScope,
+  JobsRequestOptions,
   JobAgent,
   JobResource,
   ExecutionStatus,
@@ -50,6 +74,7 @@ export type {
   JobTimelineEvent,
   ConversionFunnelResource,
   ListJobsParams,
+  ListJobOutcomeMetricsParams,
   ConversionFunnelParams,
   PageInfo,
   PagedResponse,
@@ -63,6 +88,13 @@ export {
   reportJobOutcome,
   amendJobOutcome,
   getJobOutcomeHistory,
+  listJobOutcomeMetrics,
+  appendJobOutcomeMetrics,
+  getJobTypeEconomics,
+  upsertJobTypeEconomics,
+  listJobTypeBaselines,
+  createJobTypeBaseline,
+  appendJobTypePeriodFacts,
   listJobs,
   getJob,
   getJobTypes,
@@ -77,7 +109,7 @@ export {
 } from "./_core/jobs/index.js";
 export type { JobContextData, JobContextOptions } from "./_core/jobs/index.js";
 
-export { CostLimitExceeded } from "./_core/resilience/error-handler.js";
+export { CostLimitExceeded, ReveniumApiError } from "./_core/resilience/error-handler.js";
 
 export {
   startEnforcementPolling,
@@ -87,8 +119,30 @@ export {
 
 export { enforcePreCallRules } from "./_core/enforcement/evaluator.js";
 
+export { getEnforcementCoverage } from "./_core/enforcement/coverage.js";
+
 export type { EnforcementRule } from "./_core/enforcement/cache.js";
 export type { EnforcementFilter } from "./_core/enforcement/filters.js";
+export type {
+  CoverageAccountAdministrator,
+  CoverageBlockedNow,
+  CoverageBlockedNowRule,
+  CoverageBlockedPerson,
+  CoverageBlockingRule,
+  CoverageDepartment,
+  CoverageDepartmentAdmin,
+  CoverageDepartmentRef,
+  CoverageNearestRule,
+  CoveragePerson,
+  CoverageStackRow,
+  CoverageSubject,
+  CoverageVerdict,
+  CoverageWhoCanHelp,
+  CoverageWhyApplies,
+  EnforcementCoverage,
+  EnforcementCoverageOptions,
+  EnforcementCoverageQuery,
+} from "./_core/types/enforcement-coverage.js";
 
 export { flushMeteringBuffer, getBufferStats } from "./_core/metering/buffer.js";
 export type { BufferStats } from "./_core/metering/buffer.js";

@@ -2,6 +2,14 @@ import { getLogger } from "../config/manager.js";
 import { ENV_VARS } from "../constants.js";
 
 const TICKET_ID_MAX_LENGTH = 256;
+const REGION_ENV_KEYS = [
+  "REVENIUM_REGION",
+  "AWS_REGION",
+  "AWS_DEFAULT_REGION",
+  "AZURE_REGION",
+  "GCP_REGION",
+  "GOOGLE_CLOUD_REGION",
+] as const;
 
 let cachedRegion: string | null = null;
 let regionCached = false;
@@ -29,14 +37,10 @@ export async function getRegion(): Promise<string | null> {
     return cachedRegion;
   }
 
-  const envRegion =
-    process.env.AWS_REGION ||
-    process.env.AZURE_REGION ||
-    process.env.GCP_REGION ||
-    process.env.REVENIUM_REGION;
+  const envRegion = REGION_ENV_KEYS.map((key) => process.env[key]?.trim()).find(Boolean);
 
   if (envRegion) {
-    cachedRegion = envRegion.trim();
+    cachedRegion = envRegion;
     regionCached = true;
     return cachedRegion;
   }
@@ -59,15 +63,7 @@ export async function getRegion(): Promise<string | null> {
 }
 
 export function getCredentialAlias(): string | null {
-  const logger = getLogger();
-  const alias = process.env.REVENIUM_CREDENTIAL_ALIAS || null;
-
-  if (alias && alias.length > 255) {
-    logger.warn("credentialAlias exceeds max length of 255 characters. Truncating.");
-    return alias.substring(0, 255).trim();
-  }
-
-  return alias ? alias.trim() : null;
+  return process.env.REVENIUM_CREDENTIAL_ALIAS || null;
 }
 
 export function getTraceType(): string | null {

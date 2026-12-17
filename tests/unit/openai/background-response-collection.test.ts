@@ -120,13 +120,30 @@ describe("background Responses collection through the wrapper client", () => {
   });
 
   it("carries reasoning and cached tokens of the collected job", async () => {
-    mockProviderResponses.retrieve.mockResolvedValue(completedJob());
+    const job = completedJob();
+    mockProviderResponses.retrieve.mockResolvedValue({
+      ...job,
+      usage: {
+        ...(job.usage as Record<string, unknown>),
+        input_tokens_details: {
+          cached_tokens: 100,
+          cache_write_tokens: 33,
+          cache_write_tokens_details: { ttl_12h_tokens: 33, ttl_30m_tokens: 0 },
+        },
+      },
+    });
 
     await client.responses().retrieve("resp_stub");
     await flushPromises();
 
     expect(sendToRevenium).toHaveBeenCalledWith(
-      expect.objectContaining({ reasoningTokenCount: 20, cacheReadTokenCount: 100 }),
+      expect.objectContaining({
+        reasoningTokenCount: 20,
+        cacheReadTokenCount: 100,
+        inputTokenCount: 300,
+        cacheCreationTokenCount: 33,
+        cacheCreation12hTokenCount: 33,
+      }),
       undefined,
     );
   });
@@ -155,6 +172,80 @@ describe("background Responses collection through the wrapper client", () => {
 
     expect(sendToRevenium).toHaveBeenCalledWith(
       expect.objectContaining({ agenticJobId: "job_1" }),
+      expect.anything(),
+    );
+  });
+
+  it("collects a background response without a per-call job id the metering API would reject, keeping its job type and warning once", async () => {
+    const warn = jest.spyOn(console, "warn").mockImplementation(() => undefined);
+    mockProviderResponses.create.mockResolvedValue(queuedJob());
+    mockProviderResponses.retrieve.mockResolvedValue(completedJob());
+
+    await client
+      .responses()
+      .create(
+        { model: "o4-mini", input: "hello", background: true },
+        { agenticJobId: "order #42", agenticJobType: "batch" },
+      );
+    await client.responses().retrieve("resp_stub");
+    await flushPromises();
+
+    expect(sendToRevenium).toHaveBeenCalledWith(
+      expect.not.objectContaining({ agenticJobId: expect.anything() }),
+      expect.anything(),
+    );
+    expect(sendToRevenium).toHaveBeenCalledWith(
+      expect.objectContaining({ agenticJobType: "batch" }),
+      expect.anything(),
+    );
+    expect(warn.mock.calls.filter(([, meta]) => meta?.source === "usage metadata")).toHaveLength(1);
+  });
+
+  it("a background response created inside a job context with a rejected job id keeps that context's job type when collected outside it and names the job context once", async () => {
+    const { runWithJobContext } = await import("../../../src/_core/jobs/job-context");
+    const warn = jest.spyOn(console, "warn").mockImplementation(() => undefined);
+    mockProviderResponses.create.mockResolvedValue(queuedJob());
+    mockProviderResponses.retrieve.mockResolvedValue(completedJob());
+
+    await runWithJobContext({ agenticJobId: "order #42", agenticJobType: "batch" }, async () => {
+      await client.responses().create({ model: "o4-mini", input: "hello", background: true });
+    });
+    await client.responses().retrieve("resp_stub");
+    await flushPromises();
+
+    expect(sendToRevenium).toHaveBeenCalledWith(
+      expect.not.objectContaining({ agenticJobId: expect.anything() }),
+      expect.anything(),
+    );
+    expect(sendToRevenium).toHaveBeenCalledWith(
+      expect.objectContaining({ agenticJobType: "batch" }),
+      expect.anything(),
+    );
+    expect(
+      warn.mock.calls.map(([, meta]) => meta?.source).filter((source) => source !== undefined),
+    ).toEqual(["job context"]);
+  });
+
+  it("a background response created with a rejected job id and collected with another job id sends only the collected job's fields", async () => {
+    jest.spyOn(console, "warn").mockImplementation(() => undefined);
+    mockProviderResponses.create.mockResolvedValue(queuedJob());
+    mockProviderResponses.retrieve.mockResolvedValue(completedJob());
+
+    await client
+      .responses()
+      .create(
+        { model: "o4-mini", input: "hello", background: true },
+        { agenticJobId: "order #42", agenticJobType: "batch" },
+      );
+    await client.responses().retrieve("resp_stub", { agenticJobId: "job-b" });
+    await flushPromises();
+
+    expect(sendToRevenium).toHaveBeenCalledWith(
+      expect.objectContaining({ agenticJobId: "job-b" }),
+      expect.anything(),
+    );
+    expect(sendToRevenium).toHaveBeenCalledWith(
+      expect.not.objectContaining({ agenticJobType: expect.anything() }),
       expect.anything(),
     );
   });
@@ -239,6 +330,36 @@ describe("background Responses collection through the wrapper client", () => {
 
     expect(sendToRevenium).toHaveBeenCalledWith(
       expect.objectContaining({ organizationName: "org_1", traceId: "trace_1" }),
+      expect.anything(),
+    );
+  });
+
+  it("sends only the tier the response was served at when the job was submitted by another client", async () => {
+    mockProviderResponses.retrieve.mockResolvedValue({ ...completedJob(), service_tier: "flex" });
+
+    await client.responses().retrieve("resp_stub");
+    await flushPromises();
+
+    const payload = jest.mocked(sendToRevenium).mock.calls[0][0];
+    expect(payload.actualServiceTier).toBe("flex");
+    expect(payload).not.toHaveProperty("requestedServiceTier", expect.anything());
+  });
+
+  it("sends the tier the creation call asked for next to the tier the collected job was served at", async () => {
+    mockProviderResponses.create.mockResolvedValue(queuedJob());
+    mockProviderResponses.retrieve.mockResolvedValue({
+      ...completedJob(),
+      service_tier: "default",
+    });
+
+    await client
+      .responses()
+      .create({ model: "o4-mini", input: "hello", background: true, service_tier: "flex" });
+    await client.responses().retrieve("resp_stub");
+    await flushPromises();
+
+    expect(sendToRevenium).toHaveBeenCalledWith(
+      expect.objectContaining({ requestedServiceTier: "flex", actualServiceTier: "default" }),
       expect.anything(),
     );
   });

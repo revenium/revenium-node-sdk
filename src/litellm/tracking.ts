@@ -6,6 +6,7 @@ import { getErrorMessage } from "../_core/resilience/error-handler.js";
 import { mapStopReason } from "../_core/stop-reason-mapper.js";
 import { printUsageSummary } from "../_core/prompt/summary-printer.js";
 import { extractPrompts } from "../_core/prompt/extraction.js";
+import { readServiceTier, readTemperature } from "../_core/metering/provider-call-fields.js";
 import {
   buildEnforcementCriteria,
   type EnforcementCriteria,
@@ -13,7 +14,6 @@ import {
 import {
   getEnvironment,
   getRegion,
-  getCredentialAlias,
   getTraceType,
   getTraceName,
   getParentTransactionId,
@@ -26,9 +26,19 @@ import {
 import {
   resolveSkillFields,
   resolveAgenticJobFields,
+  resolveAgenticJobFieldsSilently,
   resolvePromptContextFields,
+  resolveCallOutcomeFields,
+  resolveServiceTierFields,
+  resolveMultiAgentFields,
+  subscriberWithCredentialAlias,
 } from "../_core/metadata/metadata-builder.js";
-import { extractModelSource, extractProvider, extractModelName } from "./provider-mapper.js";
+import {
+  extractModelSource,
+  extractProvider,
+  extractModelName,
+  extractModelHost,
+} from "./provider-mapper.js";
 import { extractUsageTokens, resolveMeteredModel, type ExtractedUsageTokens } from "./usage.js";
 import type { ReveniumPayload, Subscriber, UsageMetadata } from "../_core/types/index.js";
 import type {
@@ -49,7 +59,7 @@ function buildSubscriber(metadata?: LiteLLMUsageMetadata): Subscriber | undefine
   const subscriber: Subscriber = { ...metadata.subscriber };
   if (subscriberId) subscriber.id = subscriberId;
   if (subscriberEmail) subscriber.email = subscriberEmail;
-  if (subscriberCredentialName && subscriberCredential) {
+  if (subscriberCredentialName && (subscriberCredential || !subscriber.credential)) {
     subscriber.credential = { name: subscriberCredentialName, value: subscriberCredential };
   }
 
@@ -64,6 +74,7 @@ export function buildLiteLLMEnforcementCriteria(
     { ...metadata, subscriber: buildSubscriber(metadata) },
     extractModelName(requestedModel),
     extractProvider(requestedModel),
+    resolveAgenticJobFieldsSilently(metadata),
   );
 }
 
@@ -80,6 +91,8 @@ export async function sendReveniumMetrics(
     responseFormat?: any;
     request?: LiteLLMChatCompletionRequest;
     response?: LiteLLMChatCompletionResponse;
+    systemFingerprint?: string;
+    actualServiceTier?: string;
     enforcementScope?: EnforcementCriteria;
   },
 ): Promise<void> {
@@ -96,7 +109,10 @@ export async function sendReveniumMetrics(
   const operationType = data.operationType || "CHAT";
   const isEmbedding = operationType === "EMBED";
 
-  const subscriber = buildSubscriber(data.usageMetadata);
+  const subscriber = subscriberWithCredentialAlias(
+    buildSubscriber(data.usageMetadata),
+    data.usageMetadata,
+  );
   const region = data.usageMetadata?.region || (await getRegion()) || undefined;
 
   const attributes: Record<string, unknown> = {};
@@ -175,13 +191,21 @@ export async function sendReveniumMetrics(
       data.usageMetadata?.parentTransactionId || getParentTransactionId() || undefined,
     transactionName: data.usageMetadata?.transactionName || getTransactionName() || undefined,
     region,
-    credentialAlias: data.usageMetadata?.credentialAlias || getCredentialAlias() || undefined,
     traceType: data.usageMetadata?.traceType || getTraceType() || undefined,
     traceName: data.usageMetadata?.traceName || getTraceName() || undefined,
     ...resolveAgenticJobFields(data.usageMetadata),
     ticketId: data.usageMetadata?.ticketId || getTicketId() || undefined,
+    temperature: data.usageMetadata?.temperature ?? readTemperature(data.request?.temperature),
+    systemFingerprint: data.usageMetadata?.systemFingerprint ?? data.systemFingerprint,
+    mediationLatency: data.usageMetadata?.mediationLatency,
+    modelHost: data.usageMetadata?.modelHost ?? extractModelHost(data.model),
+    requestedServiceTier: readServiceTier(data.request?.service_tier),
+    actualServiceTier: readServiceTier(data.actualServiceTier),
+    ...resolveServiceTierFields(data.usageMetadata),
+    ...resolveMultiAgentFields(data.usageMetadata),
     ...resolveSkillFields(data.usageMetadata),
     ...resolvePromptContextFields(data.usageMetadata),
+    ...resolveCallOutcomeFields(data.usageMetadata),
     attributes: Object.keys(attributes).length > 0 ? attributes : undefined,
     systemPrompt: promptData?.systemPrompt,
     inputMessages: promptData?.inputMessages,
@@ -274,6 +298,10 @@ export function extractMetadataFromHeaders(headers: Record<string, string>): Lit
     traceId: headers["x-revenium-trace-id"],
     taskType: headers["x-revenium-task-type"],
     agent: headers["x-revenium-agent"],
+    squadId: headers["x-revenium-squad-id"],
+    squadName: headers["x-revenium-squad-name"],
+    squadRole: headers["x-revenium-squad-role"],
+    agentVersion: headers["x-revenium-agent-version"],
     subscriberEmail: headers["x-revenium-subscriber-email"],
     subscriptionId: headers["x-revenium-subscription-id"],
     subscriberCredentialName: headers["x-revenium-subscriber-credential-name"],

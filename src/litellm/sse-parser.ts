@@ -58,6 +58,8 @@ export class StreamingResponseParser {
   private responseId?: string;
   private responseCreated?: number;
   private responseModel?: string;
+  private systemFingerprint?: string;
+  private actualServiceTier?: string;
 
   constructor(
     requestId: string,
@@ -122,6 +124,8 @@ export class StreamingResponseParser {
     if (!this.responseId && chunk.id) this.responseId = chunk.id;
     if (!this.responseCreated && chunk.created) this.responseCreated = chunk.created;
     if (!this.responseModel && chunk.model) this.responseModel = chunk.model;
+    if (chunk.system_fingerprint) this.systemFingerprint = chunk.system_fingerprint;
+    if (chunk.service_tier) this.actualServiceTier = chunk.service_tier;
 
     if (this.firstTokenTime === null && chunk.choices?.[0]?.delta?.content) {
       this.firstTokenTime = Date.now();
@@ -246,6 +250,8 @@ export class StreamingResponseParser {
       responseFormat: this.responseFormat,
       request: this.requestBody,
       response: reconstructedResponse,
+      systemFingerprint: this.systemFingerprint,
+      actualServiceTier: this.actualServiceTier,
       enforcementScope: this.requestContext.enforcementScope,
     });
   }

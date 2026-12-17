@@ -3,19 +3,20 @@ import { createReveniumConfig, createMockFetch } from "../../helpers/fixtures";
 const originalFetch = global.fetch;
 
 let sendFalMetrics: typeof import("../../../src/fal/tracking").sendFalMetrics;
-let retainBilledInput: typeof import("../../../src/fal/tracking").retainBilledInput;
+let retainMeteredInput: typeof import("../../../src/fal/tracking").retainMeteredInput;
 let setConfig: typeof import("../../../src/_core/config/manager").setConfig;
 let resetConfig: typeof import("../../../src/_core/config/manager").resetConfig;
 
 beforeEach(async () => {
   jest.resetModules();
   process.env.AWS_REGION = "us-east-1";
+  delete process.env.REVENIUM_CREDENTIAL_ALIAS;
 
   const manager = await import("../../../src/_core/config/manager");
   const tracking = await import("../../../src/fal/tracking");
 
   sendFalMetrics = tracking.sendFalMetrics;
-  retainBilledInput = tracking.retainBilledInput;
+  retainMeteredInput = tracking.retainMeteredInput;
   setConfig = manager.setConfig;
   resetConfig = manager.resetConfig;
 
@@ -25,6 +26,7 @@ beforeEach(async () => {
 afterEach(() => {
   global.fetch = originalFetch;
   delete process.env.AWS_REGION;
+  delete process.env.REVENIUM_CREDENTIAL_ALIAS;
   resetConfig();
   jest.restoreAllMocks();
 });
@@ -123,7 +125,7 @@ describe("sendFalMetrics IMAGE tracking", () => {
     expect(body.attributes.resolution).toBe("landscape_16_9");
   });
 
-  it("lets caller metadata override the detected IMAGE subtype", async () => {
+  it("counts and sizes the single image an upscaler returns", async () => {
     const mockFetch = createMockFetch();
     global.fetch = mockFetch;
 
@@ -133,17 +135,127 @@ describe("sendFalMetrics IMAGE tracking", () => {
       startTime: Date.now() - 2000,
       duration: 2000,
       input: { image_url: "https://example.com/in.png" },
-      result: { images: [{ url: "https://example.com/out.png", width: 2048, height: 2048 }] },
+      result: { image: { url: "https://example.com/out.png", width: 2048, height: 2048 } },
       isStreamed: false,
-      usageMetadata: { operationSubtype: "upscale" },
     });
 
     const body = JSON.parse(mockFetch.mock.calls[0][1].body);
-    expect(body.operationSubtype).toBe("upscale");
+    expect(body.actualImageCount).toBe(1);
+    expect(body.attributes.actual_image_count).toBe(1);
+    expect(body.resolution).toBe("2048x2048");
+  });
+
+  it.each([
+    ["fal-ai/clarity-upscaler", "upscale"],
+    ["fal-ai/flux-pro/kontext", "edit"],
+    ["fal-ai/flux-pro/v1/fill", "inpainting"],
+  ])("sends the subtype detected from %s as %s", async (endpointId, expected) => {
+    const mockFetch = createMockFetch();
+    global.fetch = mockFetch;
+
+    await sendFalMetrics({
+      endpointId,
+      operationType: "IMAGE",
+      startTime: Date.now() - 2000,
+      duration: 2000,
+      input: { image_url: "https://example.com/in.png" },
+      result: { images: [{ url: "https://example.com/out.png" }] },
+      isStreamed: false,
+    });
+
+    const body = JSON.parse(mockFetch.mock.calls[0][1].body);
+    expect(body.operationSubtype).toBe(expected);
+  });
+
+  it("lets caller metadata override a detected IMAGE subtype that differs from it", async () => {
+    const mockFetch = createMockFetch();
+    global.fetch = mockFetch;
+    const call = {
+      endpointId: "fal-ai/clarity-upscaler",
+      operationType: "IMAGE" as const,
+      startTime: Date.now() - 2000,
+      duration: 2000,
+      input: { image_url: "https://example.com/in.png" },
+      result: { images: [{ url: "https://example.com/out.png" }] },
+      isStreamed: false,
+    };
+
+    await sendFalMetrics(call);
+    await sendFalMetrics({ ...call, usageMetadata: { operationSubtype: "edit" } });
+
+    const [detected, overridden] = mockFetch.mock.calls.map(([, init]) => JSON.parse(init.body));
+    expect(detected.operationSubtype).toBe("upscale");
+    expect(overridden.operationSubtype).toBe("edit");
+  });
+});
+
+describe("sendFalMetrics call outcome fields", () => {
+  it("sends the caller's billing skip and no error fields on a successful image", async () => {
+    const mockFetch = createMockFetch();
+    global.fetch = mockFetch;
+
+    await sendFalMetrics({
+      endpointId: "fal-ai/flux/dev",
+      operationType: "IMAGE",
+      startTime: Date.now() - 2000,
+      duration: 2000,
+      input: { prompt: "a cat" },
+      result: { images: [{ url: "https://example.com/1.png" }] },
+      isStreamed: false,
+      usageMetadata: { billingSkipped: true, skipReason: "FREE_TIER" },
+    });
+
+    const body = JSON.parse(mockFetch.mock.calls[0][1].body);
+    expect(body).toMatchObject({
+      billingSkipped: true,
+      skipReason: "FREE_TIER",
+      stopReason: "END",
+    });
+    expect(body).not.toHaveProperty("errorCode");
+    expect(body).not.toHaveProperty("errorReason");
   });
 });
 
 describe("sendFalMetrics VIDEO tracking", () => {
+  it("sends the extend subtype detected from the endpoint", async () => {
+    const mockFetch = createMockFetch();
+    global.fetch = mockFetch;
+
+    await sendFalMetrics({
+      endpointId: "fal-ai/ltx-video/extend",
+      operationType: "VIDEO",
+      startTime: Date.now() - 5000,
+      duration: 5000,
+      input: { prompt: "keep the horse running" },
+      result: { video: { url: "https://example.com/video.mp4" } },
+      isStreamed: false,
+    });
+
+    const body = JSON.parse(mockFetch.mock.calls[0][1].body);
+    expect(body.operationSubtype).toBe("extend");
+  });
+
+  it("lets caller metadata override a detected VIDEO subtype that differs from it", async () => {
+    const mockFetch = createMockFetch();
+    global.fetch = mockFetch;
+    const call = {
+      endpointId: "fal-ai/ltx-video/extend",
+      operationType: "VIDEO" as const,
+      startTime: Date.now() - 5000,
+      duration: 5000,
+      input: { prompt: "keep the horse running" },
+      result: { video: { url: "https://example.com/video.mp4" } },
+      isStreamed: false,
+    };
+
+    await sendFalMetrics(call);
+    await sendFalMetrics({ ...call, usageMetadata: { operationSubtype: "edit" } });
+
+    const [detected, overridden] = mockFetch.mock.calls.map(([, init]) => JSON.parse(init.body));
+    expect(detected.operationSubtype).toBe("extend");
+    expect(overridden.operationSubtype).toBe("edit");
+  });
+
   it("sends VIDEO payload with duration", async () => {
     const mockFetch = createMockFetch();
     global.fetch = mockFetch;
@@ -171,7 +283,7 @@ describe("sendFalMetrics VIDEO tracking", () => {
     expect(body.attributes.operationSubtype).toBeUndefined();
   });
 
-  it("sends the model default length when the caller states none", async () => {
+  it("sends the model default length when the caller states none, without a requested length", async () => {
     const mockFetch = createMockFetch();
     global.fetch = mockFetch;
 
@@ -182,12 +294,57 @@ describe("sendFalMetrics VIDEO tracking", () => {
       duration: 5000,
       input: { prompt: "a running horse" },
       result: { video: { url: "https://example.com/video.mp4" } },
+      requestId: "req-default-length",
       isStreamed: false,
     });
 
     const body = JSON.parse(mockFetch.mock.calls[0][1].body);
     expect(body.durationSeconds).toBe(5);
     expect(body.attributes.video_duration_seconds).toBe(5);
+    expect(body.videoJobId).toBe("req-default-length");
+    expect(body).not.toHaveProperty("requestedDurationSeconds");
+  });
+
+  it("sends the stated input length as requestedDurationSeconds and the fal request id as videoJobId", async () => {
+    const mockFetch = createMockFetch();
+    global.fetch = mockFetch;
+
+    await sendFalMetrics({
+      endpointId: "fal-ai/veo3",
+      operationType: "VIDEO",
+      startTime: Date.now() - 5000,
+      duration: 5000,
+      input: { prompt: "a running horse", duration: "8s" },
+      result: { video: { url: "https://example.com/video.mp4" } },
+      requestId: "req-123",
+      isStreamed: false,
+    });
+
+    const body = JSON.parse(mockFetch.mock.calls[0][1].body);
+    expect(body.requestedDurationSeconds).toBe(8);
+    expect(body.videoJobId).toBe("req-123");
+    expect(body).not.toHaveProperty("asyncOperation");
+    expect(body).not.toHaveProperty("completionStatus");
+  });
+
+  it("sends no videoJobId when fal returned an empty request id", async () => {
+    const mockFetch = createMockFetch();
+    global.fetch = mockFetch;
+
+    await sendFalMetrics({
+      endpointId: "fal-ai/veo3",
+      operationType: "VIDEO",
+      startTime: Date.now() - 5000,
+      duration: 5000,
+      input: { prompt: "a running horse", duration: "8s" },
+      result: { video: { url: "https://example.com/video.mp4" } },
+      requestId: "",
+      isStreamed: false,
+    });
+
+    const body = JSON.parse(mockFetch.mock.calls[0][1].body);
+    expect(body.requestedDurationSeconds).toBe(8);
+    expect(body).not.toHaveProperty("videoJobId");
   });
 
   it("parses a string video duration", async () => {
@@ -699,6 +856,81 @@ describe("sendFalMetrics AUDIO tracking", () => {
     expect(body.billingUnit).toBe("PER_SECOND");
     expect(body.durationSeconds).toBe(3);
   });
+
+  it("reports the language the caller asked a transcription in", async () => {
+    const mockFetch = createMockFetch();
+    global.fetch = mockFetch;
+
+    await sendFalMetrics({
+      endpointId: "fal-ai/whisper",
+      operationType: "AUDIO",
+      startTime: Date.now() - 3000,
+      duration: 3000,
+      input: { audio_url: "https://example.com/input.mp3", language: "pt" },
+      result: { text: "Texto transcrito", duration: 12 },
+      isStreamed: false,
+    });
+
+    const body = JSON.parse(mockFetch.mock.calls[0][1].body);
+    expect(body.language).toBe("pt");
+    expect(body.isRealtime).toBe(false);
+  });
+
+  it("reports the language fal inferred when the caller did not ask for one", async () => {
+    const mockFetch = createMockFetch();
+    global.fetch = mockFetch;
+
+    await sendFalMetrics({
+      endpointId: "fal-ai/whisper",
+      operationType: "AUDIO",
+      startTime: Date.now() - 3000,
+      duration: 3000,
+      input: { audio_url: "https://example.com/input.mp3" },
+      result: { text: "Transcribed text", duration: 12, inferred_languages: ["en"] },
+      isStreamed: false,
+    });
+
+    const body = JSON.parse(mockFetch.mock.calls[0][1].body);
+    expect(body.language).toBe("en");
+  });
+
+  it("reports the voice and sample rate of a speech call", async () => {
+    const mockFetch = createMockFetch();
+    global.fetch = mockFetch;
+
+    await sendFalMetrics({
+      endpointId: "fal-ai/kokoro/american-english",
+      operationType: "AUDIO",
+      startTime: Date.now() - 1500,
+      duration: 1500,
+      input: { prompt: "Hello from Revenium!", voice: "af_heart", sample_rate: 24000 },
+      result: { audio: { url: "https://example.com/audio.wav" } },
+      isStreamed: false,
+    });
+
+    const body = JSON.parse(mockFetch.mock.calls[0][1].body);
+    expect(body.voice).toBe("af_heart");
+    expect(body.sampleRate).toBe(24000);
+  });
+
+  it("leaves out a sample rate that is not a whole number of hertz", async () => {
+    const mockFetch = createMockFetch();
+    global.fetch = mockFetch;
+
+    await sendFalMetrics({
+      endpointId: "fal-ai/kokoro/american-english",
+      operationType: "AUDIO",
+      startTime: Date.now() - 1500,
+      duration: 1500,
+      input: { prompt: "Hello from Revenium!", voice: "af_heart", sample_rate: "24000" },
+      result: { audio: { url: "https://example.com/audio.wav" } },
+      isStreamed: false,
+    });
+
+    const body = JSON.parse(mockFetch.mock.calls[0][1].body);
+    expect(body.voice).toBe("af_heart");
+    expect(body).not.toHaveProperty("sampleRate");
+  });
 });
 
 describe("sendFalMetrics CHAT tracking", () => {
@@ -768,6 +1000,268 @@ describe("sendFalMetrics CHAT tracking", () => {
       expect(imageBody).not.toHaveProperty(field);
     }
   });
+
+  it("sends the squad fields on CHAT and IMAGE records", async () => {
+    const mockFetch = createMockFetch();
+    global.fetch = mockFetch;
+    const squad = {
+      squadId: "research-squad",
+      squadName: "Research Squad",
+      squadRole: "planner",
+      agentVersion: "2.1.238",
+    };
+    const call = {
+      startTime: Date.now() - 800,
+      duration: 800,
+      isStreamed: false,
+      usageMetadata: squad,
+    };
+
+    await sendFalMetrics({
+      ...call,
+      endpointId: "openrouter/router",
+      operationType: "CHAT",
+      input: { prompt: "What is AI?" },
+      result: { usage: { prompt_tokens: 40, completion_tokens: 227, total_tokens: 267 } },
+    });
+    await sendFalMetrics({
+      ...call,
+      endpointId: "fal-ai/flux/dev",
+      operationType: "IMAGE",
+      input: { prompt: "a cat" },
+      result: { images: [{ url: "https://example.com/1.png" }] },
+    });
+
+    expect(JSON.parse(mockFetch.mock.calls[0][1].body)).toMatchObject(squad);
+    expect(JSON.parse(mockFetch.mock.calls[1][1].body)).toMatchObject(squad);
+  });
+});
+
+describe("sendFalMetrics prompt capture", () => {
+  const IMAGE_CALL = {
+    endpointId: "fal-ai/flux/schnell",
+    operationType: "IMAGE" as const,
+    startTime: Date.now() - 2000,
+    duration: 2000,
+    input: { prompt: "a red bicycle" },
+    result: {
+      images: [{ url: "https://example.com/1.png" }, { url: "https://example.com/2.png" }],
+    },
+    isStreamed: false,
+  };
+  const PROMPT_MESSAGES = [{ role: "user", content: "a red bicycle" }];
+
+  async function sendAndReadBody(
+    call: Parameters<typeof sendFalMetrics>[0],
+  ): Promise<Record<string, unknown>> {
+    const mockFetch = createMockFetch();
+    global.fetch = mockFetch;
+    await sendFalMetrics(call);
+    return JSON.parse(mockFetch.mock.calls[0][1].body);
+  }
+
+  it("sends the IMAGE prompt and image URLs when capture is on, and neither when it is off", async () => {
+    setConfig(createReveniumConfig({ capturePrompts: true }));
+    const captured = await sendAndReadBody(IMAGE_CALL);
+    setConfig(createReveniumConfig());
+    const uncaptured = await sendAndReadBody(IMAGE_CALL);
+
+    expect(JSON.parse(captured.inputMessages as string)).toEqual(PROMPT_MESSAGES);
+    expect(JSON.parse(captured.outputResponse as string)).toEqual([
+      "https://example.com/1.png",
+      "https://example.com/2.png",
+    ]);
+    expect(captured.promptsTruncated).toBe(false);
+    expect(uncaptured).not.toHaveProperty("inputMessages");
+    expect(uncaptured).not.toHaveProperty("outputResponse");
+    expect(uncaptured).not.toHaveProperty("promptsTruncated");
+  });
+
+  it.each([
+    [
+      "VIDEO",
+      "fal-ai/kling-video/v2/master/text-to-video",
+      { video: { url: "https://example.com/video.mp4" } },
+      "https://example.com/video.mp4",
+    ],
+    [
+      "AUDIO",
+      "fal-ai/stable-audio",
+      { audio: { url: "https://example.com/audio.wav" } },
+      "https://example.com/audio.wav",
+    ],
+    ["CHAT", "openrouter/router", { output: "A bicycle that is red." }, "A bicycle that is red."],
+  ] as const)(
+    "sends the %s prompt and output when capture is on",
+    async (operationType, endpointId, result, expectedOutput) => {
+      setConfig(createReveniumConfig({ capturePrompts: true }));
+
+      const body = await sendAndReadBody({ ...IMAGE_CALL, operationType, endpointId, result });
+
+      expect(JSON.parse(body.inputMessages as string)).toEqual(PROMPT_MESSAGES);
+      expect(body.outputResponse).toBe(expectedOutput);
+    },
+  );
+
+  it("sends nothing captured when usage metadata turns capture off over the config", async () => {
+    setConfig(createReveniumConfig({ capturePrompts: true }));
+
+    const captured = await sendAndReadBody(IMAGE_CALL);
+    const body = await sendAndReadBody({ ...IMAGE_CALL, usageMetadata: { capturePrompts: false } });
+
+    expect(JSON.parse(captured.inputMessages as string)).toEqual(PROMPT_MESSAGES);
+    expect(body).not.toHaveProperty("inputMessages");
+    expect(body).not.toHaveProperty("outputResponse");
+  });
+
+  it("sends the prompt and image URLs when usage metadata turns capture on over the config", async () => {
+    const body = await sendAndReadBody({ ...IMAGE_CALL, usageMetadata: { capturePrompts: true } });
+
+    expect(JSON.parse(body.inputMessages as string)).toEqual(PROMPT_MESSAGES);
+    expect(JSON.parse(body.outputResponse as string)).toEqual([
+      "https://example.com/1.png",
+      "https://example.com/2.png",
+    ]);
+  });
+
+  it("sends the single image an upscaler returns as the output", async () => {
+    setConfig(createReveniumConfig({ capturePrompts: true }));
+
+    const body = await sendAndReadBody({
+      ...IMAGE_CALL,
+      endpointId: "fal-ai/clarity-upscaler",
+      result: { image: { url: "https://example.com/upscaled.png" } },
+    });
+
+    expect(body.operationSubtype).toBe("upscale");
+    expect(JSON.parse(body.inputMessages as string)).toEqual(PROMPT_MESSAGES);
+    expect(JSON.parse(body.outputResponse as string)).toEqual(["https://example.com/upscaled.png"]);
+  });
+
+  it.each([
+    ["CHAT", "openrouter/router", { output: { a: 1 } }],
+    ["IMAGE", "fal-ai/flux/schnell", { images: [null, { url: 42 }] }],
+    ["VIDEO", "fal-ai/kling-video/v2/master/text-to-video", { video: { url: { a: 1 } } }],
+  ] as const)(
+    "still sends the %s record with the prompt when the output is not a string",
+    async (operationType, endpointId, result) => {
+      setConfig(createReveniumConfig({ capturePrompts: true }));
+
+      const body = await sendAndReadBody({
+        ...IMAGE_CALL,
+        operationType,
+        endpointId,
+        result: result as unknown as Record<string, unknown>,
+      });
+
+      expect(body.operationType).toBe(operationType);
+      expect(JSON.parse(body.inputMessages as string)).toEqual(PROMPT_MESSAGES);
+      expect(body).not.toHaveProperty("outputResponse");
+    },
+  );
+
+  it.each([
+    [
+      "VIDEO",
+      "fal-ai/kling-video/v2/master/text-to-video",
+      { video: { url: "data:video/mp4;base64,AAAA" } },
+    ],
+    ["AUDIO", "fal-ai/stable-audio", { audio: { url: "data:audio/wav;base64,AAAA" } }],
+  ] as const)(
+    "keeps an inline %s data URI out of the output while still sending the prompt",
+    async (operationType, endpointId, result) => {
+      setConfig(createReveniumConfig({ capturePrompts: true }));
+
+      const body = await sendAndReadBody({ ...IMAGE_CALL, operationType, endpointId, result });
+
+      expect(JSON.parse(body.inputMessages as string)).toEqual(PROMPT_MESSAGES);
+      expect(body).not.toHaveProperty("outputResponse");
+    },
+  );
+
+  it("sends the output alone when the call carries no prompt", async () => {
+    setConfig(createReveniumConfig({ capturePrompts: true }));
+
+    const body = await sendAndReadBody({
+      ...IMAGE_CALL,
+      input: { image_url: "https://example.com/in.png" },
+    });
+
+    expect(body).not.toHaveProperty("inputMessages");
+    expect(JSON.parse(body.outputResponse as string)).toEqual([
+      "https://example.com/1.png",
+      "https://example.com/2.png",
+    ]);
+  });
+
+  it("cuts an output longer than maxPromptSize while keeping a short prompt whole", async () => {
+    setConfig(createReveniumConfig({ capturePrompts: true, maxPromptSize: 20 }));
+
+    const body = await sendAndReadBody({
+      ...IMAGE_CALL,
+      operationType: "CHAT",
+      endpointId: "openrouter/router",
+      result: { output: "b".repeat(40) },
+    });
+
+    expect(body.promptsTruncated).toBe(true);
+    expect(JSON.parse(body.inputMessages as string)).toEqual(PROMPT_MESSAGES);
+    expect(body.outputResponse).toBe("b".repeat(20));
+  });
+
+  it("keeps inline data URIs out of the output while still sending the prompt", async () => {
+    setConfig(createReveniumConfig({ capturePrompts: true }));
+
+    const body = await sendAndReadBody({
+      ...IMAGE_CALL,
+      result: {
+        images: [{ url: "data:image/png;base64,AAAA" }, { url: "DATA:image/png;base64,BBBB" }],
+      },
+    });
+
+    expect(JSON.parse(body.inputMessages as string)).toEqual(PROMPT_MESSAGES);
+    expect(body).not.toHaveProperty("outputResponse");
+  });
+
+  it.each([
+    ["text", { text: "a red bicycle" }],
+    ["input", { input: "a red bicycle" }],
+    ["nested input prompt", { input: { prompt: "a red bicycle" } }],
+  ])("sends the AUDIO prompt read from %s", async (_source, input) => {
+    setConfig(createReveniumConfig({ capturePrompts: true }));
+
+    const body = await sendAndReadBody({
+      ...IMAGE_CALL,
+      operationType: "AUDIO",
+      endpointId: "fal-ai/chatterbox/text-to-speech",
+      input,
+      result: { audio: { url: "https://example.com/audio.wav" } },
+    });
+
+    expect(JSON.parse(body.inputMessages as string)).toEqual(PROMPT_MESSAGES);
+    expect(body.outputResponse).toBe("https://example.com/audio.wav");
+  });
+
+  it("keeps only whole image URLs that fit in maxPromptSize so outputResponse stays valid JSON", async () => {
+    setConfig(createReveniumConfig({ capturePrompts: true, maxPromptSize: 40 }));
+
+    const body = await sendAndReadBody(IMAGE_CALL);
+
+    expect(body.promptsTruncated).toBe(true);
+    expect(JSON.parse(body.inputMessages as string)).toEqual(PROMPT_MESSAGES);
+    expect(JSON.parse(body.outputResponse as string)).toEqual(["https://example.com/1.png"]);
+  });
+
+  it("cuts a prompt longer than maxPromptSize and keeps inputMessages valid JSON", async () => {
+    setConfig(createReveniumConfig({ capturePrompts: true, maxPromptSize: 10 }));
+
+    const body = await sendAndReadBody({ ...IMAGE_CALL, input: { prompt: "a".repeat(40) } });
+
+    expect(body.promptsTruncated).toBe(true);
+    expect(JSON.parse(body.inputMessages as string)).toEqual([
+      { role: "user", content: "a".repeat(10) },
+    ]);
+  });
 });
 
 describe("sendFalMetrics common fields", () => {
@@ -814,9 +1308,31 @@ describe("sendFalMetrics common fields", () => {
   });
 });
 
-describe("retainBilledInput", () => {
+describe("sendFalMetrics credential alias", () => {
+  it("sends the environment alias as the subscriber credential name", async () => {
+    process.env.REVENIUM_CREDENTIAL_ALIAS = "env-alias";
+    const mockFetch = createMockFetch();
+    global.fetch = mockFetch;
+
+    await sendFalMetrics({
+      endpointId: "fal-ai/flux/dev",
+      operationType: "IMAGE",
+      startTime: Date.now() - 1000,
+      duration: 1000,
+      input: { prompt: "a cat" },
+      result: { images: [{ url: "https://example.com/1.png" }] },
+      isStreamed: false,
+    });
+
+    const body = JSON.parse(mockFetch.mock.calls[0][1].body);
+    expect(body.subscriber).toEqual({ credential: { name: "env-alias" } });
+    expect(body).not.toHaveProperty("credentialAlias");
+  });
+});
+
+describe("retainMeteredInput", () => {
   it("keeps the billed fields and drops media inputs", () => {
-    const retained = retainBilledInput({
+    const retained = retainMeteredInput({
       prompt: "a horse running",
       duration: 5,
       num_images: 2,
@@ -824,5 +1340,16 @@ describe("retainBilledInput", () => {
     });
 
     expect(retained).toEqual({ prompt: "a horse running", duration: 5, num_images: 2 });
+  });
+
+  it("keeps the audio fields a queued speech call is metered with", () => {
+    const retained = retainMeteredInput({
+      language: "pt",
+      voice: "af_heart",
+      sample_rate: 24000,
+      image_url: "data:image/png;base64,AAAA",
+    });
+
+    expect(retained).toEqual({ language: "pt", voice: "af_heart", sample_rate: 24000 });
   });
 });

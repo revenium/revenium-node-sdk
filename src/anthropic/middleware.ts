@@ -2,7 +2,14 @@ import { UsageMetadata, ReveniumPayload, PricingTier } from "../_core/types/inde
 import { getLogger } from "../_core/config/manager.js";
 import { resolveConfig } from "../_core/config/call-config.js";
 import { sendToRevenium } from "../_core/metering/api-client.js";
+import { isBufferedForRetry } from "../_core/metering/buffer.js";
 import { buildPayload } from "../_core/metering/payload-builder.js";
+import {
+  readInferenceGeo,
+  readServiceTier,
+  readTemperature,
+  type ModelHost,
+} from "../_core/metering/provider-call-fields.js";
 import {
   extractCacheTokenCounts,
   extractCacheCreationSplit,
@@ -42,7 +49,12 @@ export interface AnthropicTrackingData {
   requestBody?: any;
   response?: any;
   provider?: AnthropicProvider;
+  modelHost?: ModelHost;
   enforcementScope?: EnforcementCriteria;
+  temperature?: number;
+  inferenceGeo?: string;
+  requestedServiceTier?: string;
+  actualServiceTier?: string;
 }
 
 export function detectVisionContent(params?: any): boolean {
@@ -170,6 +182,8 @@ export interface AnthropicUsageCounts {
   cacheCreation1hTokens?: number;
   reasoningTokens?: number;
   stopReason?: string;
+  inferenceGeo?: string;
+  actualServiceTier?: string;
 }
 
 function addReportedTokens(total: number | undefined, additional: unknown): number | undefined {
@@ -225,6 +239,8 @@ export function extractUsageFromResponse(response: any): AnthropicUsageCounts {
       ...extractCacheCreationSplit(usage),
       reasoningTokens: extractAnthropicThinkingTokens(usage),
       stopReason: response?.stop_reason,
+      inferenceGeo: readInferenceGeo(usage.inference_geo),
+      actualServiceTier: readServiceTier(usage.service_tier),
     },
     usage.iterations,
   );
@@ -239,6 +255,8 @@ export function extractUsageFromStream(chunks: any[]): AnthropicUsageCounts {
   let cacheCreation1hTokens: number | undefined;
   let reasoningTokens: number | undefined;
   let stopReason: string | undefined;
+  let inferenceGeo: string | undefined;
+  let actualServiceTier: string | undefined;
   let iterations: unknown;
 
   for (const chunk of chunks) {
@@ -278,6 +296,8 @@ export function extractUsageFromStream(chunks: any[]): AnthropicUsageCounts {
     if (chunk?.delta?.stop_reason) {
       stopReason = chunk.delta.stop_reason;
     }
+    inferenceGeo = readInferenceGeo(usage?.inference_geo) ?? inferenceGeo;
+    actualServiceTier = readServiceTier(usage?.service_tier) ?? actualServiceTier;
     if (Array.isArray(usage?.iterations)) {
       iterations = usage.iterations;
     }
@@ -293,6 +313,8 @@ export function extractUsageFromStream(chunks: any[]): AnthropicUsageCounts {
       cacheCreation1hTokens,
       reasoningTokens,
       stopReason,
+      inferenceGeo,
+      actualServiceTier,
     },
     iterations,
   );
@@ -357,16 +379,17 @@ export function trackUsageAsync(data: AnthropicTrackingData): Promise<void> {
     return Promise.resolve();
   }
 
-  const promptData =
-    data.requestBody && data.response
-      ? extractAnthropicPrompts(data.requestBody, data.response, data.metadata)
-      : null;
-
   const failSilent = config.failSilent ?? DEFAULT_CONFIG.FAIL_SILENT;
+  const provider = data.provider ?? DIRECT_ANTHROPIC_PROVIDER;
 
   return (async () => {
     let payload: ReveniumPayload | undefined;
     try {
+      const promptData =
+        data.requestBody && data.response
+          ? extractAnthropicPrompts(data.requestBody, data.response, data.metadata)
+          : null;
+
       payload = await buildPayload({
         operationType: "CHAT",
         model: data.model,
@@ -374,10 +397,17 @@ export function trackUsageAsync(data: AnthropicTrackingData): Promise<void> {
         startTime: data.requestTime.getTime(),
         responseTime: data.responseTime.getTime(),
         duration: data.duration,
-        provider: data.provider ?? DIRECT_ANTHROPIC_PROVIDER,
+        provider,
         modelSource: "ANTHROPIC",
         middlewareSource: MIDDLEWARE_SOURCE,
         usageMetadata: data.metadata,
+        providerFields: {
+          temperature: readTemperature(data.temperature),
+          inferenceGeo: readInferenceGeo(data.inferenceGeo),
+          modelHost: data.modelHost,
+          requestedServiceTier: readServiceTier(data.requestedServiceTier),
+          actualServiceTier: readServiceTier(data.actualServiceTier),
+        },
         usage: {
           prompt_tokens: data.inputTokens,
           completion_tokens: data.outputTokens,
@@ -408,18 +438,33 @@ export function trackUsageAsync(data: AnthropicTrackingData): Promise<void> {
 
       await sendToRevenium(payload!, data.enforcementScope);
     } catch (error) {
-      logger.warn("Anthropic tracking failed", {
+      const details = {
         error: error instanceof Error ? error.message : String(error),
         requestId: data.requestId,
-      });
+      };
 
-      if (!failSilent) {
-        throw error;
+      if (failSilent) {
+        logger.warn("Anthropic tracking failed", details);
+        return;
       }
+
+      if (isBufferedForRetry(error)) {
+        logger.warn("Anthropic tracking record buffered for retry", details);
+        return;
+      }
+
+      logger.error("Anthropic tracking failed", details);
+      throw error;
     } finally {
       if (payload) {
         printUsageSummary(payload);
       }
     }
   })();
+}
+
+function absorbLoggedTrackingFailure(): void {}
+
+export function trackUsageInBackground(data: AnthropicTrackingData): Promise<void> {
+  return trackUsageAsync(data).catch(absorbLoggedTrackingFailure);
 }

@@ -19,7 +19,12 @@ import {
   type ResponseCreateParamsWithTools,
 } from "openai/lib/ResponsesParser";
 import { randomUUID } from "crypto";
-import { Config, ReveniumPayload, UsageMetadata } from "../_core/types/index.js";
+import {
+  Config,
+  ProviderCallFields,
+  ReveniumPayload,
+  UsageMetadata,
+} from "../_core/types/index.js";
 import { getLogger } from "../_core/config/manager.js";
 import { DEFAULT_IMAGE_MODEL } from "../_core/constants.js";
 import { sendToRevenium } from "../_core/metering/api-client.js";
@@ -27,6 +32,7 @@ import {
   buildPayload,
   buildImagePayload,
   buildAudioPayload,
+  type AudioPayloadExtra,
   type ImagePayloadExtra,
 } from "../_core/metering/payload-builder.js";
 import type {
@@ -34,7 +40,7 @@ import type {
   ImageOperationSubtype,
   LegacyAudioOperationSubtype,
 } from "../_core/metering/operation-subtype.js";
-import { mapStopReason } from "../_core/stop-reason-mapper.js";
+import { ERROR_STOP_REASON, mapStopReason } from "../_core/stop-reason-mapper.js";
 import { printUsageSummary } from "../_core/prompt/summary-printer.js";
 import {
   shouldCapturePrompts,
@@ -42,7 +48,8 @@ import {
   extractPrompts,
   getMaxPromptSize,
 } from "../_core/prompt/extraction.js";
-import { ProviderInfo, getProviderMetadata } from "./provider-detection.js";
+import { ProviderInfo, getProviderMetadata, modelHostForOpenAI } from "./provider-detection.js";
+import { readServiceTier, readTemperature } from "../_core/metering/provider-call-fields.js";
 import { azureAudioModelName, azureImageModelName } from "./azure-model-name.js";
 import {
   isTerminalResponseStatus,
@@ -62,28 +69,42 @@ import {
   type EnforcementCriteria,
 } from "../_core/enforcement/evaluator.js";
 import {
-  resolveAgenticJobFields,
+  mergeAgenticJobFields,
+  mergeCollectedMetadata,
   resolveCallMetadata,
+  withProviderError,
 } from "../_core/metadata/metadata-builder.js";
 import { getRegion } from "../_core/metadata/trace-fields.js";
+
+export interface ResponsesUsage {
+  input_tokens?: number;
+  output_tokens?: number;
+  total_tokens?: number;
+  cached_tokens?: number;
+  output_tokens_details?: { reasoning_tokens?: number };
+  input_tokens_details?: {
+    cached_tokens?: number;
+    cache_write_tokens?: number;
+    cache_write_tokens_details?: { ttl_12h_tokens?: number };
+  };
+}
 
 interface ResponsesAPIResult {
   id?: string;
   model?: string;
-  usage?: {
-    input_tokens?: number;
-    output_tokens?: number;
-    total_tokens?: number;
-    cached_tokens?: number;
-    output_tokens_details?: { reasoning_tokens?: number };
-    input_tokens_details?: { cached_tokens?: number };
-  };
+  usage?: ResponsesUsage;
   status?: string;
   created_at?: number;
   completed_at?: number;
   output_text?: string;
   incomplete_details?: { reason?: string } | null;
+  error?: { code?: string; message?: string } | null;
+  service_tier?: string | null;
   [key: string]: unknown;
+}
+
+function responseFailure(response: ResponsesAPIResult | null): unknown {
+  return response?.error ?? undefined;
 }
 
 interface ResponsesUsageCounts {
@@ -92,19 +113,38 @@ interface ResponsesUsageCounts {
   totalTokens: number;
   reasoningTokens?: number;
   cachedTokens?: number;
+  cacheCreationTokens?: number;
+  cacheCreation12hTokens?: number;
+  actualServiceTier?: string;
+}
+
+function inputWithoutCacheWrite(inputTokens: number, cacheWriteTokens?: number): number {
+  if (!cacheWriteTokens || cacheWriteTokens <= 0) return inputTokens;
+  if (cacheWriteTokens > inputTokens) {
+    getLogger().warn("OpenAI cache-write tokens exceed input tokens, metering input unchanged", {
+      inputTokens,
+      cacheWriteTokens,
+    });
+    return inputTokens;
+  }
+  return inputTokens - cacheWriteTokens;
 }
 
 export function extractResponsesUsage(
-  response: Pick<ResponsesAPIResult, "usage"> | null,
+  response: Pick<ResponsesAPIResult, "usage" | "service_tier"> | null,
 ): ResponsesUsageCounts {
   const usage = response?.usage ?? {};
+  const cacheWriteTokens = usage.input_tokens_details?.cache_write_tokens;
 
   return {
-    promptTokens: usage.input_tokens || 0,
+    promptTokens: inputWithoutCacheWrite(usage.input_tokens || 0, cacheWriteTokens),
     completionTokens: usage.output_tokens || 0,
     totalTokens: usage.total_tokens || 0,
     reasoningTokens: usage.output_tokens_details?.reasoning_tokens,
     cachedTokens: usage.input_tokens_details?.cached_tokens ?? usage.cached_tokens,
+    cacheCreationTokens: cacheWriteTokens,
+    cacheCreation12hTokens: usage.input_tokens_details?.cache_write_tokens_details?.ttl_12h_tokens,
+    actualServiceTier: readServiceTier(response?.service_tier),
   };
 }
 
@@ -135,6 +175,7 @@ interface PendingResponseContext {
   metadata?: UsageMetadata;
   messages?: unknown[];
   enforcementScope?: EnforcementCriteria;
+  requestFields: OpenAIRequestFields;
 }
 
 interface OpenAIClientWithResponses {
@@ -148,6 +189,17 @@ export const MIDDLEWARE_SOURCE = "revenium-openai-node";
 
 const skipTracking: TrackUsageFn = () => undefined;
 
+export type OpenAIRequestFields = Pick<ProviderCallFields, "temperature" | "requestedServiceTier">;
+
+type OpenAIRequestParams = object & { temperature?: unknown; service_tier?: unknown };
+
+export function readRequestFields(params: OpenAIRequestParams): OpenAIRequestFields {
+  return {
+    temperature: readTemperature(params.temperature),
+    requestedServiceTier: readServiceTier(params.service_tier),
+  };
+}
+
 interface UsageTracking {
   requestId: string;
   model: string;
@@ -157,6 +209,7 @@ interface UsageTracking {
   reasoningTokens?: number;
   cachedTokens?: number;
   cacheCreationTokens?: number;
+  cacheCreation12hTokens?: number;
   duration: number;
   startTime?: number;
   finishReason: string | null;
@@ -168,6 +221,10 @@ interface UsageTracking {
   responseContent?: string;
   onDeliveryFailure?: () => void;
   enforcementScope?: EnforcementCriteria;
+  temperature?: number;
+  systemFingerprint?: string;
+  requestedServiceTier?: string;
+  actualServiceTier?: string;
 }
 
 type FailedCallTracking = Pick<
@@ -179,7 +236,15 @@ type FailedCallTracking = Pick<
   | "providerInfo"
   | "messages"
   | "enforcementScope"
-> & { startTime: number };
+  | "temperature"
+  | "requestedServiceTier"
+> & { startTime: number; error: unknown };
+
+type ImageRequest = (
+  | OpenAI.ImageGenerateParams
+  | OpenAI.ImageEditParams
+  | OpenAI.ImageCreateVariationParams
+) & { stream?: boolean | null };
 
 interface MeteredChatStream {
   stream: Stream<OpenAI.ChatCompletionChunk>;
@@ -191,9 +256,7 @@ export function trackUsageAsync(trackingData: UsageTracking): void {
 
   Promise.resolve()
     .then(() => {
-      const providerMeta = trackingData.providerInfo
-        ? getProviderMetadata(trackingData.providerInfo)
-        : { provider: "OpenAI", modelSource: "OPENAI" };
+      const providerMeta = getProviderMetadata(trackingData.providerInfo);
 
       const promptData = trackingData.messages
         ? extractPrompts(
@@ -215,6 +278,13 @@ export function trackUsageAsync(trackingData: UsageTracking): void {
         modelSource: providerMeta.modelSource,
         middlewareSource: MIDDLEWARE_SOURCE,
         usageMetadata: trackingData.usageMetadata,
+        providerFields: {
+          temperature: trackingData.temperature,
+          systemFingerprint: trackingData.systemFingerprint,
+          modelHost: modelHostForOpenAI(trackingData.providerInfo),
+          requestedServiceTier: trackingData.requestedServiceTier,
+          actualServiceTier: trackingData.actualServiceTier,
+        },
         usage: {
           prompt_tokens: trackingData.promptTokens,
           completion_tokens: trackingData.completionTokens,
@@ -222,6 +292,7 @@ export function trackUsageAsync(trackingData: UsageTracking): void {
           reasoning_tokens: trackingData.reasoningTokens,
           cached_tokens: trackingData.cachedTokens,
           cache_creation_tokens: trackingData.cacheCreationTokens,
+          cache_creation_12h_tokens: trackingData.cacheCreation12hTokens,
         },
         stopReason: mapStopReason(trackingData.finishReason, logger),
         isStreamed: trackingData.isStreamed || false,
@@ -245,15 +316,31 @@ export function trackUsageAsync(trackingData: UsageTracking): void {
     });
 }
 
-export function trackFailedCall({ startTime, ...call }: FailedCallTracking): void {
+export function trackFailedCall({ startTime, error, ...call }: FailedCallTracking): void {
   trackUsageAsync({
     ...call,
+    usageMetadata: withProviderError(call.usageMetadata, error, OpenAI.APIUserAbortError),
     promptTokens: 0,
     completionTokens: 0,
     totalTokens: 0,
     duration: Date.now() - startTime,
     finishReason: "error",
   });
+}
+
+async function withFailedCallMetering<T>(
+  call: () => Promise<T>,
+  metadata: UsageMetadata | undefined,
+  meterFailure: (failureMetadata: UsageMetadata | undefined) => void,
+): Promise<T> {
+  try {
+    return await call();
+  } catch (error) {
+    if (!isCostLimitRefusal(error)) {
+      meterFailure(withProviderError(metadata, error, OpenAI.APIUserAbortError));
+    }
+    throw error;
+  }
 }
 
 export function trackEmbeddingsUsageAsync(trackingData: {
@@ -266,11 +353,10 @@ export function trackEmbeddingsUsageAsync(trackingData: {
   requestStartTime: number;
   providerInfo?: ProviderInfo;
   enforcementScope?: EnforcementCriteria;
+  failed?: boolean;
 }): void {
   const logger = getLogger();
-  const providerMeta = trackingData.providerInfo
-    ? getProviderMetadata(trackingData.providerInfo)
-    : { provider: "OpenAI", modelSource: "OPENAI" };
+  const providerMeta = getProviderMetadata(trackingData.providerInfo);
 
   buildPayload({
     operationType: "EMBED",
@@ -282,11 +368,12 @@ export function trackEmbeddingsUsageAsync(trackingData: {
     modelSource: providerMeta.modelSource,
     middlewareSource: MIDDLEWARE_SOURCE,
     usageMetadata: trackingData.usageMetadata,
+    providerFields: { modelHost: modelHostForOpenAI(trackingData.providerInfo) },
     usage: {
-      prompt_tokens: trackingData.promptTokens,
-      total_tokens: trackingData.totalTokens,
+      prompt_tokens: trackingData.failed ? 0 : trackingData.promptTokens,
+      total_tokens: trackingData.failed ? 0 : trackingData.totalTokens,
     },
-    stopReason: "END",
+    stopReason: trackingData.failed ? ERROR_STOP_REASON : "END",
     isStreamed: false,
   })
     .then(async (payload) => {
@@ -382,6 +469,7 @@ export function trackAudioUsageAsync(
   providerInfo: ProviderInfo,
   metadata?: UsageMetadata,
   enforcementScope?: EnforcementCriteria,
+  extra?: AudioPayloadExtra,
 ): void {
   const logger = getLogger();
   const providerMeta = getProviderMetadata(providerInfo);
@@ -400,6 +488,7 @@ export function trackAudioUsageAsync(
             providerMeta.modelSource,
             MIDDLEWARE_SOURCE,
             metadata,
+            extra,
           ),
           request,
           providerInfo,
@@ -485,6 +574,7 @@ export class CompletionsInterface {
 
     const startTime = Date.now();
     const requestId = randomUUID();
+    const requestFields = readRequestFields(params);
 
     try {
       const { result: response, meteredElsewhere } = await runProviderCall(
@@ -517,6 +607,9 @@ export class CompletionsInterface {
             ? sanitizeCredentials(responseContent)
             : undefined,
         enforcementScope,
+        ...requestFields,
+        systemFingerprint: response.system_fingerprint ?? undefined,
+        actualServiceTier: readServiceTier(response.service_tier),
       });
 
       return response;
@@ -529,16 +622,17 @@ export class CompletionsInterface {
         isStreamed: false,
         messages: params.messages,
         enforcementScope,
+        ...requestFields,
       });
     }
   }
 
   private rethrowFailedCall(
     error: unknown,
-    failedCall: Omit<FailedCallTracking, "providerInfo">,
+    failedCall: Omit<FailedCallTracking, "providerInfo" | "error">,
   ): never {
     if (!isCostLimitRefusal(error)) {
-      trackFailedCall({ ...failedCall, providerInfo: this.providerInfo });
+      trackFailedCall({ ...failedCall, error, providerInfo: this.providerInfo });
     }
     throw error;
   }
@@ -586,6 +680,7 @@ export class CompletionsInterface {
         isStreamed: true,
         messages: params.messages,
         enforcementScope,
+        ...readRequestFields(params),
       });
     }
   }
@@ -620,6 +715,7 @@ export class CompletionsInterface {
         startTime,
         enforcementScope,
         stream.controller?.signal,
+        readRequestFields(params),
       );
 
     return { stream, meter };
@@ -662,10 +758,25 @@ export class EmbeddingsInterface {
     const startTime = Date.now();
     const requestId = randomUUID();
 
-    const { result: response, meteredElsewhere } = await runProviderCall(
-      MIDDLEWARE_SOURCE,
+    const { result: response, meteredElsewhere } = await withFailedCallMetering(
+      () =>
+        runProviderCall(MIDDLEWARE_SOURCE, metadata, () =>
+          this.client.embeddings.create(cleanParams),
+        ),
       metadata,
-      () => this.client.embeddings.create(cleanParams),
+      (failureMetadata) =>
+        trackEmbeddingsUsageAsync({
+          transactionId: requestId,
+          model: params.model,
+          promptTokens: 0,
+          totalTokens: 0,
+          duration: Date.now() - startTime,
+          usageMetadata: failureMetadata,
+          requestStartTime: startTime,
+          providerInfo: this.providerInfo,
+          enforcementScope,
+          failed: true,
+        }),
     );
 
     if (meteredElsewhere) return response;
@@ -709,7 +820,14 @@ export class ImagesInterface {
     );
     await enforceCostControls(enforcementScope);
     const startTime = Date.now();
-    const response = await this.originalImages.generate(cleanParams);
+    const response = await this.requestImages(
+      "generation",
+      params,
+      startTime,
+      metadata,
+      enforcementScope,
+      () => this.originalImages.generate(cleanParams),
+    );
 
     if (isStreamRequest(params) && isAsyncIterable(response)) {
       return instrumentImageStream(
@@ -756,7 +874,14 @@ export class ImagesInterface {
     );
     await enforceCostControls(enforcementScope);
     const startTime = Date.now();
-    const response = await this.originalImages.edit(cleanParams);
+    const response = await this.requestImages(
+      "edit",
+      params,
+      startTime,
+      metadata,
+      enforcementScope,
+      () => this.originalImages.edit(cleanParams),
+    );
 
     if (isStreamRequest(params) && isAsyncIterable(response)) {
       return instrumentImageStream(
@@ -806,7 +931,14 @@ export class ImagesInterface {
     );
     await enforceCostControls(enforcementScope);
     const startTime = Date.now();
-    const response = await this.originalImages.createVariation(cleanParams);
+    const response = await this.requestImages(
+      "variation",
+      params,
+      startTime,
+      metadata,
+      enforcementScope,
+      () => this.originalImages.createVariation(cleanParams),
+    );
     const duration = Date.now() - startTime;
     trackImageUsageAsync(
       "variation",
@@ -822,6 +954,69 @@ export class ImagesInterface {
     );
     return response;
   }
+
+  private requestImages<T>(
+    operationSubtype: ImageOperationSubtype,
+    params: ImageRequest,
+    startTime: number,
+    metadata: UsageMetadata | undefined,
+    enforcementScope: EnforcementCriteria,
+    call: () => Promise<T>,
+  ): Promise<T> {
+    return withFailedCallMetering(call, metadata, (failureMetadata) =>
+      trackImageUsageAsync(
+        operationSubtype,
+        undefined,
+        params,
+        startTime,
+        Date.now() - startTime,
+        this.config,
+        this.providerInfo,
+        failureMetadata,
+        { failed: true, isStreamed: isStreamRequest(params) },
+        enforcementScope,
+      ),
+    );
+  }
+}
+
+interface AudioCallContext {
+  config: Config;
+  providerInfo: ProviderInfo;
+  metadata?: UsageMetadata;
+  enforcementScope: EnforcementCriteria;
+}
+
+async function meterAudioCall<T>(
+  operationSubtype: AudioOperationSubtype,
+  request: unknown,
+  call: () => Promise<T>,
+  { config, providerInfo, metadata, enforcementScope }: AudioCallContext,
+): Promise<T> {
+  const startTime = Date.now();
+  const trackAudio = (
+    response: T | undefined,
+    usageMetadata: UsageMetadata | undefined,
+    extra?: AudioPayloadExtra,
+  ) =>
+    trackAudioUsageAsync(
+      operationSubtype,
+      response,
+      request,
+      startTime,
+      Date.now() - startTime,
+      config,
+      providerInfo,
+      usageMetadata,
+      enforcementScope,
+      extra,
+    );
+
+  const response = await withFailedCallMetering(call, metadata, (failureMetadata) =>
+    trackAudio(undefined, failureMetadata, { failed: true }),
+  );
+  trackAudio(response, metadata);
+  return response;
 }
 
 export class AudioTranscriptionsInterface {
@@ -845,23 +1040,15 @@ export class AudioTranscriptionsInterface {
     const { metadata, cleanParams } = resolveCallMetadata(params, callMetadata);
     const enforcementScope = enforcementScopeFor(this.providerInfo, params.model, metadata);
     await enforceCostControls(enforcementScope);
-    const startTime = Date.now();
-    const response = await this.originalTranscriptions.create(
-      cleanParams as OpenAI.Audio.TranscriptionCreateParamsNonStreaming,
-    );
-    const duration = Date.now() - startTime;
-    trackAudioUsageAsync(
+    return meterAudioCall(
       "transcription",
-      response,
       params,
-      startTime,
-      duration,
-      this.config,
-      this.providerInfo,
-      metadata,
-      enforcementScope,
+      () =>
+        this.originalTranscriptions.create(
+          cleanParams as OpenAI.Audio.TranscriptionCreateParamsNonStreaming,
+        ),
+      { config: this.config, providerInfo: this.providerInfo, metadata, enforcementScope },
     );
-    return response;
   }
 }
 
@@ -886,21 +1073,12 @@ export class AudioTranslationsInterface {
     const { metadata, cleanParams } = resolveCallMetadata(params, callMetadata);
     const enforcementScope = enforcementScopeFor(this.providerInfo, params.model, metadata);
     await enforceCostControls(enforcementScope);
-    const startTime = Date.now();
-    const response = await this.originalTranslations.create(cleanParams);
-    const duration = Date.now() - startTime;
-    trackAudioUsageAsync(
+    return meterAudioCall(
       "translation",
-      response,
       params,
-      startTime,
-      duration,
-      this.config,
-      this.providerInfo,
-      metadata,
-      enforcementScope,
+      () => this.originalTranslations.create(cleanParams),
+      { config: this.config, providerInfo: this.providerInfo, metadata, enforcementScope },
     );
-    return response;
   }
 }
 
@@ -922,21 +1100,12 @@ export class AudioSpeechInterface {
     const { metadata, cleanParams } = resolveCallMetadata(params, callMetadata);
     const enforcementScope = enforcementScopeFor(this.providerInfo, params.model, metadata);
     await enforceCostControls(enforcementScope);
-    const startTime = Date.now();
-    const response = await this.originalSpeech.create(cleanParams);
-    const duration = Date.now() - startTime;
-    trackAudioUsageAsync(
-      "tts",
-      response,
-      params,
-      startTime,
-      duration,
-      this.config,
-      this.providerInfo,
+    return meterAudioCall("tts", params, () => this.originalSpeech.create(cleanParams), {
+      config: this.config,
+      providerInfo: this.providerInfo,
       metadata,
       enforcementScope,
-    );
-    return response;
+    });
   }
 }
 
@@ -995,6 +1164,7 @@ export class ResponsesInterface {
     const startTime = Date.now();
     const requestId = randomUUID();
     const isStreamed = Boolean(params.stream);
+    const requestFields = readRequestFields(params);
 
     try {
       const result = await responsesAPI.create(cleanParams);
@@ -1025,6 +1195,7 @@ export class ResponsesInterface {
         metadata,
         messages: toInputMessages(params.input),
         enforcementScope,
+        requestFields,
       });
 
       return response;
@@ -1034,11 +1205,13 @@ export class ResponsesInterface {
           requestId,
           model: params.model as string,
           startTime,
+          error,
           usageMetadata: metadata,
           isStreamed,
           providerInfo: this.providerInfo,
           messages: toInputMessages(params.input),
           enforcementScope,
+          ...requestFields,
         });
       }
       throw error;
@@ -1064,7 +1237,7 @@ export class ResponsesInterface {
 
     const collectedResponseId = response.id || responseId;
     const pending = this.ledger.contextFor(collectedResponseId);
-    const collectionMetadata = { ...pending?.metadata, ...metadata };
+    const collectionMetadata = mergeCollectedMetadata(pending?.metadata, metadata);
     this.meterTerminalResponse({
       response,
       responseId: collectedResponseId,
@@ -1078,6 +1251,9 @@ export class ResponsesInterface {
           ? sanitizeCredentials(response.output_text)
           : undefined,
       enforcementScope: pending?.enforcementScope,
+      requestFields: pending?.requestFields ?? {
+        temperature: readTemperature(response.temperature),
+      },
     });
 
     return response;
@@ -1091,9 +1267,10 @@ export class ResponsesInterface {
   ): void {
     if (response.id) {
       this.ledger.rememberContext(response.id, {
-        metadata: { ...resolveAgenticJobFields(metadata), ...metadata },
+        metadata: mergeAgenticJobFields(metadata),
         messages: shouldCapturePrompts(metadata) ? toInputMessages(params.input) : undefined,
         enforcementScope,
+        requestFields: readRequestFields(params),
       });
     }
 
@@ -1114,6 +1291,7 @@ export class ResponsesInterface {
     messages: unknown[];
     responseContent?: string;
     enforcementScope?: EnforcementCriteria;
+    requestFields: OpenAIRequestFields;
   }): void {
     const { response, responseId } = metering;
     if (!this.ledger.claim(responseId)) return;
@@ -1129,13 +1307,17 @@ export class ResponsesInterface {
         response.incomplete_details?.reason,
         getLogger(),
       ),
-      usageMetadata: withResponseIdempotencyKey(responseId, metering.metadata),
+      usageMetadata: withResponseIdempotencyKey(
+        responseId,
+        withProviderError(metering.metadata, responseFailure(response)),
+      ),
       isStreamed: false,
       providerInfo: this.providerInfo,
       messages: metering.messages,
       responseContent: metering.responseContent,
       onDeliveryFailure: () => this.ledger.release(responseId),
       enforcementScope: metering.enforcementScope,
+      ...metering.requestFields,
     });
   }
 
@@ -1174,10 +1356,15 @@ export class ResponsesInterface {
     const capturePrompts = runWithCallConfig(this.config, () => shouldCapturePrompts(metadata));
     const maxPromptSize = runWithCallConfig(this.config, getMaxPromptSize);
 
-    const track = (finishReason: string | null) =>
+    const track = (finishReason: string | null, error?: unknown) =>
       runWithCallConfig(this.config, () => {
         const responseId = finalResponse?.id;
         if (responseId && !this.ledger.claim(responseId)) return;
+        const callMetadata = withProviderError(
+          metadata,
+          error ?? responseFailure(finalResponse),
+          OpenAI.APIUserAbortError,
+        );
 
         trackUsageAsync({
           timeToFirstToken: firstTokenTime ? firstTokenTime - startTime : undefined,
@@ -1186,13 +1373,16 @@ export class ResponsesInterface {
           ...extractResponsesUsage(finalResponse),
           duration: Date.now() - startTime,
           finishReason,
-          usageMetadata: responseId ? withResponseIdempotencyKey(responseId, metadata) : metadata,
+          usageMetadata: responseId
+            ? withResponseIdempotencyKey(responseId, callMetadata)
+            : callMetadata,
           isStreamed: true,
           providerInfo: this.providerInfo,
           messages: toInputMessages(params.input),
           responseContent: fullContent ? sanitizeCredentials(fullContent) : undefined,
           onDeliveryFailure: responseId ? () => this.ledger.release(responseId) : undefined,
           enforcementScope,
+          ...readRequestFields(params),
         });
       });
 
@@ -1230,7 +1420,7 @@ export class ResponsesInterface {
       track(resolvedStopReason());
     } catch (error) {
       metered = true;
-      track("error");
+      track("error", error);
       throw error;
     } finally {
       if (!metered) track(resolvedStopReason());

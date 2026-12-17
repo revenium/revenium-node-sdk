@@ -2,13 +2,17 @@ import { randomUUID } from "crypto";
 import type { Content, ContentListUnion, PartUnion } from "@google/genai";
 import { Subscriber, UsageMetadata } from "../_core/types/index.js";
 import { getLogger } from "../_core/config/manager.js";
+import { PROVIDER_LABELS } from "../_core/constants.js";
 import { resolveConfig } from "../_core/config/call-config.js";
 import { getErrorMessage } from "../_core/resilience/error-handler.js";
 import { sendToRevenium } from "../_core/metering/api-client.js";
 import { resolveReportedCount } from "../_core/metering/cache-tokens.js";
+import { MODEL_HOSTS } from "../_core/metering/provider-call-fields.js";
 import { buildPayload } from "../_core/metering/payload-builder.js";
 import { ERROR_STOP_REASON } from "../_core/stop-reason-mapper.js";
 import { printUsageSummary } from "../_core/prompt/summary-printer.js";
+import { withProviderError } from "../_core/metadata/metadata-builder.js";
+import { readableText } from "../_core/enforcement/identity.js";
 import {
   buildEnforcementCriteria,
   type EnforcementCriteria,
@@ -25,10 +29,6 @@ import {
 } from "./types.js";
 
 const MIDDLEWARE_SOURCE = "revenium-google-node";
-
-export const GOOGLE_PROVIDER = "Google";
-
-const MAX_ERROR_REASON_LENGTH = 255;
 
 const ASPECT_RATIO_TO_RESOLUTION: Record<string, string> = {
   "1:1": "1024x1024",
@@ -55,6 +55,7 @@ export function mapGoogleFinishReason(finishReason: any, defaultReason: string =
       case "STOP":
         return "END";
       case "MAX_TOKENS":
+      case "CONTINUATION":
         return "TOKEN_LIMIT";
       case "TOO_MANY_TOOL_CALLS":
         return "COMPLETION_LIMIT";
@@ -69,6 +70,10 @@ export function mapGoogleFinishReason(finishReason: any, defaultReason: string =
       case "IMAGE_PROHIBITED_CONTENT":
       case "IMAGE_RECITATION":
       case "MALFORMED_FUNCTION_CALL":
+      case "MALFORMED_RESPONSE":
+      case "MISSING_THOUGHT_SIGNATURE":
+      case "ESCALATION":
+      case "PUP_LIMITED_DISABLED":
       case "UNEXPECTED_TOOL_CALL":
       case "NO_IMAGE":
         return ERROR_STOP_REASON;
@@ -157,6 +162,7 @@ const GOOGLE_ONLY_FIELDS: Record<GoogleOnlyField, true> = {
   subscriberCredential: true,
   subscriberCredentialName: true,
   modelSource: true,
+  priorityTier: true,
 };
 
 function mergeGoogleSubscriber(meta: GoogleUsageMetadata): Subscriber | undefined {
@@ -164,7 +170,7 @@ function mergeGoogleSubscriber(meta: GoogleUsageMetadata): Subscriber | undefine
   const email = meta.subscriber?.email ?? meta.subscriberEmail;
   const credential =
     meta.subscriber?.credential ??
-    (meta.subscriberCredential
+    (meta.subscriberCredential || meta.subscriberCredentialName
       ? { name: meta.subscriberCredentialName || "apiKey", value: meta.subscriberCredential }
       : undefined);
 
@@ -191,18 +197,18 @@ export function buildGoogleEnforcementCriteria(
   model: string,
   meta?: GoogleUsageMetadata,
 ): EnforcementCriteria {
-  const criteria = buildEnforcementCriteria(mapGoogleUsageMetadata(meta), model, GOOGLE_PROVIDER);
+  const criteria = buildEnforcementCriteria(
+    mapGoogleUsageMetadata(meta),
+    model,
+    PROVIDER_LABELS.GOOGLE,
+  );
   if (meta?.subscriber?.credential) return criteria;
-  return { ...criteria, credential: meta?.subscriberCredentialName ?? meta?.subscriberCredential };
-}
-
-export function withGoogleErrorReason(
-  usageMetadata: UsageMetadata | undefined,
-  error: unknown,
-): UsageMetadata {
   return {
-    ...usageMetadata,
-    errorReason: truncateString(getErrorMessage(error), MAX_ERROR_REASON_LENGTH).value,
+    ...criteria,
+    credential:
+      readableText(meta?.subscriberCredentialName) ??
+      readableText(meta?.subscriberCredential) ??
+      criteria.credential,
   };
 }
 
@@ -289,10 +295,14 @@ function mergeStreamedUsageMetadata(previous: any, chunk: any): any {
   };
 }
 
+export function withGoogleResponseFields<R extends object>(response: R, fields: Partial<R>): R {
+  return Object.assign(Object.create(Object.getPrototypeOf(response)), response, fields);
+}
+
 export function mergeStreamedGoogleResponse(previous: any, chunk: any): any {
   if (!previous) return chunk;
   if (!chunk) return previous;
-  return Object.assign(Object.create(Object.getPrototypeOf(chunk)), chunk, {
+  return withGoogleResponseFields(chunk, {
     usageMetadata: mergeStreamedUsageMetadata(previous.usageMetadata, chunk.usageMetadata),
   });
 }
@@ -363,6 +373,7 @@ export async function trackGoogleUsageAsync(params: {
   isStreaming: boolean;
   modelSource: "GOOGLE" | "GOOGLE_VERTEX_AI";
   usageMetadata?: GoogleUsageMetadata;
+  temperature?: number;
   prompts?: string[];
   systemPrompt?: string;
   timeToFirstToken?: number;
@@ -384,7 +395,7 @@ export async function trackGoogleUsageAsync(params: {
       params.usageMetadata?.responseQualityScore ?? confidenceScore;
   }
 
-  const usageMeta = failed ? withGoogleErrorReason(providedMeta, params.error) : providedMeta;
+  const usageMeta = withProviderError(providedMeta, params.error);
 
   const promptData = params.prompts
     ? extractGooglePrompts(
@@ -414,10 +425,14 @@ export async function trackGoogleUsageAsync(params: {
       requestId: params.transactionId,
       startTime: params.startTime.getTime(),
       duration,
-      provider: GOOGLE_PROVIDER,
+      provider: PROVIDER_LABELS.GOOGLE,
       modelSource: params.modelSource,
       middlewareSource: MIDDLEWARE_SOURCE,
       usageMetadata: usageMeta,
+      providerFields: {
+        temperature: params.temperature,
+        modelHost: params.modelSource === "GOOGLE_VERTEX_AI" ? MODEL_HOSTS.VERTEX : undefined,
+      },
       usage: {
         prompt_tokens: inputTokens,
         completion_tokens:

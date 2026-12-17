@@ -5,7 +5,7 @@ import { loadConfigFromEnv } from "../_core/config/loader.js";
 import { Config } from "../_core/types/index.js";
 import { ENV_VARS } from "../_core/constants.js";
 import { patchAnthropic, unpatchAnthropic, isAnthropicPatched } from "./wrapper.js";
-import { trackUsageAsync } from "./middleware.js";
+import { trackUsageInBackground } from "./middleware.js";
 import type { AnthropicTrackingData } from "./middleware.js";
 import {
   getMeteringCircuitBreaker,
@@ -88,7 +88,7 @@ export function getStatus(): {
 }
 
 export function trackAnthropicCall(trackingData: AnthropicTrackingData): void {
-  trackUsageAsync(trackingData);
+  void trackUsageInBackground(trackingData);
 }
 
 export function reset(): void {

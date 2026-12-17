@@ -119,6 +119,8 @@ async function handleNonStreamingResponse(
       responseFormat,
       request: requestBody,
       response: responseData,
+      systemFingerprint: responseData.system_fingerprint ?? undefined,
+      actualServiceTier: responseData.service_tier ?? undefined,
       enforcementScope: requestContext.enforcementScope,
     });
   } catch (error) {

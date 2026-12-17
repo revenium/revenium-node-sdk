@@ -4,7 +4,7 @@ import { ENFORCEMENT_CONFIG } from "../constants.js";
 import { CostLimitExceeded, type CostLimitDirective } from "../resilience/error-handler.js";
 import type { EnforcementSnapshot } from "./cache.js";
 import type { EnforcementCriteria } from "./evaluator.js";
-import { normalizeIdentityKey } from "./identity.js";
+import { normalizeIdentityKey, readableText } from "./identity.js";
 
 interface MeteringBlock extends CostLimitDirective {
   reveniumApiKey: string;
@@ -26,6 +26,7 @@ function scopeKey(reveniumApiKey: string, scope: EnforcementCriteria): string {
     scope.taskType,
     scope.organizationName,
     scope.credential,
+    readableText(scope.agenticJobType)?.toLowerCase(),
   ]);
 }
 

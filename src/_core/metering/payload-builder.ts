@@ -1,10 +1,16 @@
 import { randomUUID } from "crypto";
-import { PricingTier, ReveniumPayload, UsageMetadata } from "../types/index.js";
+import { getLogger } from "../config/manager.js";
+import {
+  PricingTier,
+  PriorityTier,
+  ProviderCallFields,
+  ReveniumPayload,
+  UsageMetadata,
+} from "../types/index.js";
 import { buildMetadataFields, resolvePromptContextFields } from "../metadata/metadata-builder.js";
 import {
   getEnvironment,
   getRegion,
-  getCredentialAlias,
   getTraceType,
   getTraceName,
   getTicketId,
@@ -30,12 +36,52 @@ import { readAudioUsage } from "./audio-usage.js";
 import { DEFAULT_IMAGE_MODEL } from "../constants.js";
 
 const DEFAULT_IMAGE_RESOLUTION = "1024x1024";
+const TRANSLATION_TARGET_LANGUAGE = "en";
+
+const AUDIO_FIELD_MAX_LENGTHS = {
+  language: 10,
+  voice: 50,
+  responseFormat: 50,
+  audioFormat: 20,
+  targetLanguage: 50,
+} as const;
+
+type AudioTextField = keyof typeof AUDIO_FIELD_MAX_LENGTHS;
+
+export type AudioFieldSources = Partial<Record<AudioTextField | "sampleRate", unknown>>;
+
+type AudioFields = Pick<ReveniumPayload, AudioTextField | "sampleRate" | "isRealtime">;
+
+function fitsAudioColumn(field: AudioTextField, value: unknown): value is string {
+  if (typeof value !== "string" || value.length === 0) return false;
+  if (value.length <= AUDIO_FIELD_MAX_LENGTHS[field]) return true;
+  getLogger().debug("Audio field longer than the metering API accepts was left out", {
+    field,
+    length: value.length,
+  });
+  return false;
+}
+
+function isPositiveInteger(value: unknown): value is number {
+  return typeof value === "number" && Number.isInteger(value) && value > 0;
+}
+
+export function buildAudioFields(
+  subtype: AudioOperationSubtype,
+  sources: AudioFieldSources,
+): AudioFields {
+  const fields: AudioFields = { isRealtime: subtype === "realtime" };
+  for (const field of Object.keys(AUDIO_FIELD_MAX_LENGTHS) as AudioTextField[]) {
+    const value = sources[field];
+    if (fitsAudioColumn(field, value)) fields[field] = value;
+  }
+  if (isPositiveInteger(sources.sampleRate)) fields.sampleRate = sources.sampleRate;
+  return fields;
+}
 
 function resolveEnvDefaultedFields(metadataFields: Record<string, unknown>) {
   return {
     environment: (metadataFields.environment as string) ?? getEnvironment() ?? undefined,
-    credentialAlias:
-      (metadataFields.credentialAlias as string) ?? getCredentialAlias() ?? undefined,
     traceType: (metadataFields.traceType as string) ?? getTraceType() ?? undefined,
     traceName: (metadataFields.traceName as string) ?? getTraceName() ?? undefined,
     ticketId: (metadataFields.ticketId as string) ?? getTicketId() ?? undefined,
@@ -57,6 +103,7 @@ export interface PayloadParams {
   modelSource: string;
   middlewareSource: string;
   usageMetadata?: UsageMetadata;
+  providerFields?: ProviderCallFields;
   usage: {
     prompt_tokens: number | null;
     completion_tokens?: number;
@@ -66,6 +113,7 @@ export interface PayloadParams {
     cache_creation_tokens?: number;
     cache_creation_5m_tokens?: number;
     cache_creation_1h_tokens?: number;
+    cache_creation_12h_tokens?: number;
   };
   stopReason: string;
   isStreamed: boolean;
@@ -107,10 +155,12 @@ export async function buildPayload(params: PayloadParams): Promise<ReveniumPaylo
     cacheReadTokenCount: params.usage.cached_tokens ?? undefined,
     cacheCreation5mTokenCount: params.usage.cache_creation_5m_tokens ?? undefined,
     cacheCreation1hTokenCount: params.usage.cache_creation_1h_tokens ?? undefined,
+    cacheCreation12hTokenCount: params.usage.cache_creation_12h_tokens ?? undefined,
     stopReason: params.stopReason,
     isStreamed: params.isStreamed,
     timeToFirstToken: params.timeToFirstToken,
     pricingTier: params.pricingTier,
+    ...params.providerFields,
     ...metadataFields,
     ...resolvePromptContextFields(params.usageMetadata),
     ...resolveEnvDefaultedFields(metadataFields),
@@ -139,6 +189,7 @@ export interface ImagePayloadExtra {
   timeToFirstToken?: number;
   stopReason?: string;
   region?: string;
+  priorityTier?: PriorityTier;
   tokens?: {
     input: number | null;
     output: number | null;
@@ -215,6 +266,7 @@ export function buildImagePayload(
     ...metadataFields,
     ...resolveEnvDefaultedFields(metadataFields),
     region: (metadataFields.region as string) ?? extra?.region,
+    priorityTier: extra?.priorityTier,
     operationSubtype,
     requestedImageCount,
     actualImageCount,
@@ -223,6 +275,10 @@ export function buildImagePayload(
     style,
     attributes,
   };
+}
+
+export interface AudioPayloadExtra {
+  failed?: boolean;
 }
 
 export function buildAudioPayload(
@@ -235,6 +291,7 @@ export function buildAudioPayload(
   modelSource: string,
   middlewareSource: string,
   usageMetadata?: UsageMetadata,
+  extra?: AudioPayloadExtra,
 ): ReveniumPayload {
   const now = new Date().toISOString();
   const requestTime = new Date(startTime).toISOString();
@@ -249,7 +306,9 @@ export function buildAudioPayload(
   let characterCount: number | undefined;
   let inputAudioTokenCount: number | undefined;
 
-  const requestedCharacterCount = typeof request.input === "string" ? request.input.length : 0;
+  const failed = extra?.failed ?? false;
+  const requestedCharacterCount =
+    failed || typeof request.input !== "string" ? 0 : request.input.length;
   const audioUsage = readAudioUsage(response);
   const billingUnit = resolveAudioBillingUnit(
     operationSubtype,
@@ -259,21 +318,29 @@ export function buildAudioPayload(
   );
   const producesAudio =
     operationSubtype === "tts" || operationSubtype === "speech" || operationSubtype === "synthesis";
+  let audioFieldSources: AudioFieldSources;
 
   if (producesAudio) {
+    const responseFormat = request.response_format || "mp3";
     attributes.voice = request.voice;
     attributes.speed = request.speed;
-    attributes.response_format = request.response_format || "mp3";
+    attributes.response_format = responseFormat;
+    audioFieldSources = { voice: request.voice, responseFormat, audioFormat: responseFormat };
   } else {
-    attributes.language = request.language || response.language;
-    attributes.response_format = request.response_format || "json";
+    const language = request.language || response?.language;
+    const responseFormat = request.response_format || "json";
+    const targetLanguage =
+      operationSubtype === "translation" ? TRANSLATION_TARGET_LANGUAGE : undefined;
+    attributes.language = language;
+    attributes.response_format = responseFormat;
     attributes.temperature = request.temperature;
-    if (operationSubtype === "translation") {
-      attributes.target_language = "en";
+    if (targetLanguage) {
+      attributes.target_language = targetLanguage;
     }
     if (request.timestamp_granularities) {
       attributes.timestamp_granularities = request.timestamp_granularities;
     }
+    audioFieldSources = { language, responseFormat, targetLanguage };
   }
 
   if (billingUnit === "per_character") {
@@ -305,7 +372,7 @@ export function buildAudioPayload(
     reasoningTokenCount: undefined,
     cacheCreationTokenCount: undefined,
     cacheReadTokenCount: undefined,
-    stopReason: "END",
+    stopReason: failed ? ERROR_STOP_REASON : "END",
     isStreamed: false,
     timeToFirstToken: undefined,
     ...metadataFields,
@@ -315,20 +382,29 @@ export function buildAudioPayload(
     durationSeconds,
     characterCount,
     inputAudioTokenCount,
+    ...buildAudioFields(operationSubtype, audioFieldSources),
     attributes,
   };
 }
 
 export interface VideoPayloadExtra {
   videoDurationSeconds?: number;
+  requestedDurationSeconds?: number;
   resolution?: string;
   aspectRatio?: string;
   quality?: string;
   frameRate?: number;
-  serviceTier?: string;
+  priorityTier?: PriorityTier;
   region?: string;
   asyncJobId?: string;
-  failed?: boolean;
+  failure?: VideoFailure;
+}
+
+export type VideoFailure = "FAILED" | "PARTIAL_TIMEOUT" | "UNCONFIRMED";
+
+function resolveVideoCompletionStatus(failure?: VideoFailure): ReveniumPayload["completionStatus"] {
+  if (failure === undefined) return "SUCCESS";
+  return failure === "UNCONFIRMED" ? undefined : failure;
 }
 
 export function buildVideoPayload(
@@ -350,7 +426,8 @@ export function buildVideoPayload(
     metadataFields.operationSubtype,
     detectedSubtype,
   );
-  const videoDurationSeconds = extra?.failed ? 0 : extra?.videoDurationSeconds;
+  const failed = extra?.failure !== undefined;
+  const videoDurationSeconds = failed ? 0 : extra?.videoDurationSeconds;
 
   const attributes: Record<string, unknown> = {
     billing_unit: "per_second",
@@ -359,7 +436,6 @@ export function buildVideoPayload(
     aspect_ratio: extra?.aspectRatio,
     quality: extra?.quality,
     frame_rate: extra?.frameRate,
-    service_tier: extra?.serviceTier,
     region: extra?.region,
     async_job_id: extra?.asyncJobId,
   };
@@ -382,14 +458,19 @@ export function buildVideoPayload(
     reasoningTokenCount: undefined,
     cacheCreationTokenCount: undefined,
     cacheReadTokenCount: undefined,
-    stopReason: extra?.failed ? ERROR_STOP_REASON : "END",
+    stopReason: failed ? ERROR_STOP_REASON : "END",
     isStreamed: false,
     timeToFirstToken: undefined,
     ...metadataFields,
     ...resolveEnvDefaultedFields(metadataFields),
     region: (metadataFields.region as string) ?? extra?.region,
+    priorityTier: extra?.priorityTier,
     operationSubtype,
     durationSeconds: videoDurationSeconds,
+    requestedDurationSeconds: extra?.requestedDurationSeconds,
+    videoJobId: extra?.asyncJobId,
+    asyncOperation: extra?.asyncJobId ? true : undefined,
+    completionStatus: resolveVideoCompletionStatus(extra?.failure),
     resolution: extra?.resolution,
     attributes,
   };

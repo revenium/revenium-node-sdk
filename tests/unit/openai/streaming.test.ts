@@ -226,9 +226,10 @@ describe("StreamingWrapper metering", () => {
     await flushPromises();
 
     expect(sendToRevenium).toHaveBeenCalledWith(
-      expect.objectContaining({ stopReason: "ERROR" }),
+      expect.objectContaining({ stopReason: "ERROR", errorReason: "stream broke" }),
       expect.anything(),
     );
+    expect(jest.mocked(sendToRevenium).mock.calls[0][0]).not.toHaveProperty("errorCode");
   });
 
   it("meters an abandoned stream as CANCELLED", async () => {

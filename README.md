@@ -23,18 +23,19 @@ A professional-grade Node.js middleware that integrates with OpenAI, Azure OpenA
 
 ## Supported Providers
 
-| Provider         | Sub-Path Import                      | API Pattern                                                 |
-| ---------------- | ------------------------------------ | ----------------------------------------------------------- |
-| OpenAI           | `@revenium/middleware/openai`        | `Initialize()` / `GetClient()`                              |
-| Azure OpenAI     | `@revenium/middleware/openai`        | `Initialize()` / `GetClient()` (auto-detected)              |
-| Anthropic        | `@revenium/middleware/anthropic`     | `initialize()` / `configure()` / auto-init on import        |
-| Foundry          | `@revenium/middleware/anthropic`     | Same as Anthropic (auto-detected from the base URL)         |
-| Google GenAI     | `@revenium/middleware/google/genai`  | Your `GoogleGenAI` client / `configure()` / patch on import |
-| Google Vertex AI | `@revenium/middleware/google/vertex` | Your `GoogleGenAI` client / `configure()` / patch on import |
-| Perplexity       | `@revenium/middleware/perplexity`    | `Initialize()` / `GetClient()`                              |
-| LiteLLM          | `@revenium/middleware/litellm`       | `initialize()` / `configure()` / `enable()` / `disable()`   |
-| fal.ai           | `@revenium/middleware/fal`           | `Initialize()` / `GetClient()`                              |
-| Tool Metering    | `@revenium/middleware/tools`         | `meterTool()` / `reportToolCall()`                          |
+| Provider                         | Sub-Path Import                      | API Pattern                                                 |
+| -------------------------------- | ------------------------------------ | ----------------------------------------------------------- |
+| OpenAI                           | `@revenium/middleware/openai`        | `Initialize()` / `GetClient()`                              |
+| Azure OpenAI                     | `@revenium/middleware/openai`        | `Initialize()` / `GetClient()` (auto-detected)              |
+| Anthropic                        | `@revenium/middleware/anthropic`     | `initialize()` / `configure()` / auto-init on import        |
+| Foundry                          | `@revenium/middleware/anthropic`     | Same as Anthropic (auto-detected from the base URL)         |
+| Google Cloud (Anthropic managed) | `@revenium/middleware/anthropic`     | Same as Anthropic (auto-detected from the base URL)         |
+| Google GenAI                     | `@revenium/middleware/google/genai`  | Your `GoogleGenAI` client / `configure()` / patch on import |
+| Google Vertex AI                 | `@revenium/middleware/google/vertex` | Your `GoogleGenAI` client / `configure()` / patch on import |
+| Perplexity                       | `@revenium/middleware/perplexity`    | `Initialize()` / `GetClient()`                              |
+| LiteLLM                          | `@revenium/middleware/litellm`       | `initialize()` / `configure()` / `enable()` / `disable()`   |
+| fal.ai                           | `@revenium/middleware/fal`           | `Initialize()` / `GetClient()`                              |
+| Tool Metering                    | `@revenium/middleware/tools`         | `meterTool()` / `reportToolCall()`                          |
 
 ## Getting Started
 
@@ -356,26 +357,37 @@ Auto-initializes on import. Manual control available:
 The host serving Claude is detected from the Anthropic client's `baseURL`: `services.ai.azure.com`
 and its subdomains meter as `provider: "Foundry"`, the AWS Bedrock runtime and Bedrock Mantle
 hosts used by `AnthropicBedrock` and `AnthropicBedrockMantle` as `"AWS"`, the Vertex AI
-`aiplatform.googleapis.com` hosts used by `AnthropicVertex` as `"Google"`, and every other host as
-`"Anthropic"`. A Foundry, Bedrock or Vertex AI endpoint reached through a proxy or gateway hostname
-meters as `"Anthropic"`, since only the configured `baseURL` is visible to the client.
-`modelSource` is `ANTHROPIC` in every case, and no other payload field changes.
+`aiplatform.googleapis.com` hosts used by `AnthropicVertex` as `"Google"`, the
+`claude.googleapis.com` host used by `AnthropicGoogleCloud` for Claude on Google Cloud managed by
+Anthropic as `"Google"`, and every other host as `"Anthropic"`. A Foundry, Bedrock, Vertex AI or
+Google Cloud endpoint reached through a proxy or gateway hostname meters as `"Anthropic"`, since
+only the configured `baseURL` is visible to the client. `modelSource` is `ANTHROPIC` in every case.
+`modelHost` is `bedrock` for Bedrock, `vertex` for Vertex AI and `foundry` for Foundry; Google
+Cloud managed by Anthropic and the Anthropic API send none. An `AnthropicGoogleCloud` client
+created without `project` resolves its `baseURL` only once `client.ready` settles, so calls it
+starts before then meter as `"Anthropic"` and are checked against cost controls on the Anthropic
+provider; pass `project`, or set `ANTHROPIC_GOOGLE_CLOUD_PROJECT` or `GOOGLE_CLOUD_PROJECT`, or
+`await client.ready` before the first call, to meter and check every call as `"Google"`.
 
-`AnthropicBedrock`, `AnthropicVertex` and `AnthropicFoundry` are metered whether they share the
-application's copy of `@anthropic-ai/sdk` or the package manager installed a separate copy for
-them, as it does when the application's `@anthropic-ai/sdk` is outside the range
-`@anthropic-ai/bedrock-sdk`, `@anthropic-ai/vertex-sdk` or `@anthropic-ai/foundry-sdk` supports. In
-the ES module build, such a separate copy is patched a moment after initialization;
-`await anthropicReady()` after initialization and before the first Bedrock, Vertex or Foundry call
-so that call is metered too; called before initialization, it resolves at once. In the CommonJS
-build it is already patched when initialization returns. The middleware loads these three packages by name at run time, so an application bundled with esbuild or webpack, for
-example through the AWS CDK `NodejsFunction`, must mark them as external and install them next to
-the bundle; a bundled copy is invisible to the middleware and its calls go unmetered.
+`AnthropicBedrock`, `AnthropicVertex`, `AnthropicFoundry` and `AnthropicGoogleCloud` are metered
+whether they share the application's copy of `@anthropic-ai/sdk` or the package manager installed a
+separate copy for them, as it does when the application's `@anthropic-ai/sdk` is outside the range
+`@anthropic-ai/bedrock-sdk`, `@anthropic-ai/vertex-sdk`, `@anthropic-ai/foundry-sdk` or
+`@anthropic-ai/google-cloud-sdk` supports. In the ES module build, such a separate copy is patched a
+moment after initialization; `await anthropicReady()` after initialization and before the first
+Bedrock, Vertex, Foundry or Google Cloud call so that call is metered too; called before
+initialization, it resolves at once. In the CommonJS build it is already patched when
+initialization returns. The middleware loads these four packages by name at run time, so an
+application bundled with esbuild or webpack, for example through the AWS CDK `NodejsFunction`, must
+mark them as external and install them next to the bundle; a bundled copy is invisible to the
+middleware and its calls go unmetered.
 
-`client.beta.messages` emits the same usage records as `client.messages`: `create` (streamed or
-not), `stream`, `parse` and `toolRunner` each produce exactly one record per model call, whether
-the result is awaited, iterated, split with `tee()`, converted with `toReadableStream()` or read
-as a raw `Response` through `asResponse()`. Compaction iterations reported under
+`client.messages` and `client.beta.messages` emit the same usage records: `create` (streamed or
+not), `stream`, `parse` and the beta `toolRunner` each produce exactly one record per model call,
+whether the result is awaited, read through `withResponse()`, iterated, split with `tee()`,
+converted with `toReadableStream()` or read as a raw `Response` through `asResponse()`. A `create`
+that is not streamed, or that the provider rejects, is recorded even when its result is never read;
+a streamed `create` is recorded when its stream is read. Compaction iterations reported under
 `usage.iterations` are added to the metered token counts, since the Anthropic beta API excludes
 them from the top-level `usage` fields.
 
@@ -391,6 +403,19 @@ by Revenium for as long as its idempotency store retains the key (24 hours by de
 reading them again meters them again. At most 32 batch records are sent at once, so the results
 loop waits while 32 are still being delivered. Batch records carry no prompt capture, since the
 batch does not expose the request.
+
+With `failSilent: false`, an Anthropic metering failure never ends the process. A record Revenium
+could not receive because of a timeout, a network error, an HTTP 408, 429, 500, 502, 503 or 504
+after the retries, or an open circuit breaker is kept in the metering buffer for retry and logged as
+the warning `Anthropic tracking record buffered for retry`. Each of those HTTP answers is still
+logged as the error `Revenium API error response` on every attempt, so an alert on errors fires up to
+`maxRetries` + 1 times for a record that is only waiting for its retry. Any other failure, such as a
+400 the API refuses or a record that cannot be serialized, is logged as the error
+`Anthropic tracking failed`. Logs go to the logger set with `setLogger()`, or without one to
+`console.warn` and `console.error` with the prefixes `[Revenium Warning]` and `[Revenium Error]`. A
+direct call to `trackUsageAsync()` rejects with that error, so it can be caught, and resolves once
+the record is buffered, where earlier versions rejected. With `failSilent: true`, the default, every
+failure is logged as a warning.
 
 Not metered:
 
@@ -494,6 +519,10 @@ Media type is detected via a two-phase approach: first by regex matching on the 
 
 > **Fallback:** Unknown endpoints default to IMAGE metering. A warning is logged automatically for unrecognized endpoints.
 
+The `operationSubtype` of IMAGE and VIDEO records is also detected from the endpoint ID: an image endpoint with `upscal`, `esrgan`, `aura-sr` or `super-resolution` is an `upscale`, one with `inpaint`, `outpaint`, `/fill` or `eraser` is `inpainting`, and one with `/edit`, `image-to-image`, `kontext`, `background/remove` or a similar edit pattern is an `edit`; a `text-to-image` endpoint is always a `generation`. A video endpoint with `upscal` is an `upscale`, one with `extend` an `extend`, and one with `video-to-video`, `/edit` or `vace` an `edit`. Any other endpoint is a `generation`. An `operationSubtype` passed in the metadata takes precedence over the detected one.
+
+With prompt capture on (`capturePrompts`), fal records carry the input `prompt`, or the `text` of a text-to-speech call, as `inputMessages` and the output as `outputResponse`: the image URLs, the video or audio URL, or the chat output. Media fal returns inline as a `data:` URI is never captured.
+
 ### LiteLLM
 
 HTTP client patching for LiteLLM proxy:
@@ -530,13 +559,17 @@ Any request sent through the patched HTTP client can carry attribution as `x-rev
 | `x-revenium-trace-name`                 | `traceName`                   |
 | `x-revenium-task-type`                  | `taskType`                    |
 | `x-revenium-agent`                      | `agent`                       |
+| `x-revenium-squad-id`                   | `squadId`                     |
+| `x-revenium-squad-name`                 | `squadName`                   |
+| `x-revenium-squad-role`                 | `squadRole`                   |
+| `x-revenium-agent-version`              | `agentVersion`                |
 | `x-revenium-environment`                | `environment`                 |
 | `x-revenium-region`                     | `region`                      |
 | `x-revenium-operation-subtype`          | `operationSubtype`            |
 | `x-revenium-retry-number`               | `retryNumber`                 |
 | `x-revenium-parent-transaction-id`      | `parentTransactionId`         |
 | `x-revenium-transaction-name`           | `transactionName`             |
-| `x-revenium-credential-alias`           | `credentialAlias`             |
+| `x-revenium-credential-alias`           | `subscriber.credential.name`  |
 | `x-revenium-ticket-id`                  | `ticketId`                    |
 | `x-revenium-agentic-job-id`             | `agenticJobId`                |
 | `x-revenium-agentic-job-name`           | `agenticJobName`              |
@@ -556,15 +589,15 @@ Any request sent through the patched HTTP client can carry attribution as `x-rev
 | `x-revenium-subagent-type`              | `subagentType`                |
 | `x-revenium-capture-prompts`            | prompt capture toggle         |
 
-Subscriber headers are independent: supplying only an id, or only an email, still attributes the call. A credential is attached only when both the name and the value are supplied.
+Subscriber headers are independent: supplying only an id, or only an email, still attributes the call. A credential is attached when its name is supplied, with or without a value. `x-revenium-credential-alias` names the credential only when no subscriber id, email or credential is supplied, following the credential alias rules in [Metadata Fields](#metadata-fields).
 
 LiteLLM calls made inside a `JobContext` are tagged with that job, as with every other provider. When the same job field is supplied more than once, the per-request `x-revenium-agentic-job-*` header wins over the active job context, and the job context wins over the `REVENIUM_AGENTIC_JOB_*` environment variables.
 
-`x-revenium-ticket-id` is truncated at 256 characters, and an `x-revenium-agentic-job-id` the metering API would reject is dropped with a warning rather than failing the whole record. Prefer `JobContext.run()` over `JobContext.start()` in a shared-process server: `start()` has no scope end, so the job stays attached to everything the process handles afterwards.
+`x-revenium-ticket-id` is truncated at 256 characters, and an `x-revenium-agentic-job-id` outside the accepted job id format (see [Metadata Fields](#metadata-fields)) is dropped with a warning rather than failing the whole record. Prefer `JobContext.run()` over `JobContext.start()` in a shared-process server: `start()` has no scope end, so the job stays attached to everything the process handles afterwards.
 
 ## Tool Metering
 
-Track custom tool and external API calls. Available from any provider sub-path or directly via `@revenium/middleware/tools`.
+Track custom tool and external API calls. Available from any provider sub-path or directly via `@revenium/middleware/tools`. A process that only meters tools does not need to initialize a provider: with none initialized, tool events are sent with `REVENIUM_METERING_API_KEY` from the environment, and the first tool event loads `.env.local` and `.env` into `process.env`.
 
 Tool calls made inside a `JobContext` are tagged with that job, with the same precedence as completions: the per-call `agenticJobId` field (or `usageMetadata.agenticJobId`) wins over the active job context, and the job context wins over the `REVENIUM_AGENTIC_JOB_ID` environment variable. A job id the metering API would reject is dropped with a warning and the next source in that order is used. As with completions, prefer `JobContext.run()` over `JobContext.start()` in a shared-process server.
 
@@ -620,38 +653,62 @@ const result = await meterTool(
 
 All fields are optional and can be set per-request via `usageMetadata`:
 
-| Field                    | Type   | Description                                              |
-| ------------------------ | ------ | -------------------------------------------------------- |
-| `traceId`                | string | Unique identifier for session or conversation tracking   |
-| `taskType`               | string | Type of AI task (e.g., "chat", "embedding")              |
-| `agent`                  | string | AI agent or bot identifier                               |
-| `organizationName`       | string | Organization or company name                             |
-| `productName`            | string | Product or feature name                                  |
-| `subscriptionId`         | string | Subscription plan identifier                             |
-| `environment`            | string | Deployment environment, overrides `REVENIUM_ENVIRONMENT` |
-| `region`                 | string | Cloud region, overrides the detected region              |
-| `ticketId`               | string | Ticket or work item the request belongs to               |
-| `responseQualityScore`   | number | Custom quality rating (0.0-1.0)                          |
-| `subscriber.id`          | string | Unique user identifier                                   |
-| `subscriber.email`       | string | User email address                                       |
-| `subscriber.credential`  | object | Authentication credential (`name` and `value`)           |
-| `skillName`              | string | Name of the skill that produced the request              |
-| `skillSource`            | string | Where the skill came from (e.g., "projectSettings")      |
-| `skillKind`              | string | Kind of skill (e.g., "workflow")                         |
-| `skillPluginName`        | string | Plugin that provides the skill                           |
-| `skillMarketplaceName`   | string | Marketplace the skill plugin came from                   |
-| `skillInvocationTrigger` | string | How the skill was invoked (e.g., "user-slash")           |
-| `effort`                 | string | Reasoning effort tag (e.g., "high"), max 16 chars        |
-| `promptId`               | string | Prompt identifier, max 64 chars                          |
-| `promptLength`           | number | Prompt length, integer from 0 to 2147483647              |
-| `querySource`            | string | Where the query came from, max 128 chars                 |
-| `speed`                  | string | Speed tag (e.g., "fast"), max 16 chars                   |
-| `subagentType`           | string | Subagent type that issued the request, max 128 chars     |
-| `operationSubtype`       | string | Overrides the detected image/audio/video subtype         |
+| Field                        | Type    | Description                                               |
+| ---------------------------- | ------- | --------------------------------------------------------- |
+| `traceId`                    | string  | Unique identifier for session or conversation tracking    |
+| `taskType`                   | string  | Type of AI task (e.g., "chat", "embedding")               |
+| `agent`                      | string  | AI agent or bot identifier                                |
+| `organizationName`           | string  | Organization or company name                              |
+| `productName`                | string  | Product or feature name                                   |
+| `subscriptionId`             | string  | Subscription plan identifier                              |
+| `environment`                | string  | Deployment environment, overrides `REVENIUM_ENVIRONMENT`  |
+| `region`                     | string  | Cloud region, overrides the detected region               |
+| `ticketId`                   | string  | Ticket or work item the request belongs to                |
+| `agenticJobId`               | string  | Agentic job the request belongs to                        |
+| `responseQualityScore`       | number  | Custom quality rating (0.0-1.0)                           |
+| `subscriber.id`              | string  | Unique user identifier                                    |
+| `subscriber.email`           | string  | User email address                                        |
+| `subscriber.credential`      | object  | Authentication credential (`name`, optional `value`)      |
+| `skillName`                  | string  | Name of the skill that produced the request               |
+| `skillSource`                | string  | Where the skill came from (e.g., "projectSettings")       |
+| `skillKind`                  | string  | Kind of skill (e.g., "workflow")                          |
+| `skillPluginName`            | string  | Plugin that provides the skill                            |
+| `skillMarketplaceName`       | string  | Marketplace the skill plugin came from                    |
+| `skillInvocationTrigger`     | string  | How the skill was invoked (e.g., "user-slash")            |
+| `effort`                     | string  | Reasoning effort tag (e.g., "high"), max 16 chars         |
+| `promptId`                   | string  | Prompt identifier, max 64 chars                           |
+| `promptLength`               | number  | Prompt length, integer from 0 to 2147483647               |
+| `querySource`                | string  | Where the query came from, max 128 chars                  |
+| `speed`                      | string  | Speed tag (e.g., "fast"), max 16 chars                    |
+| `subagentType`               | string  | Subagent type that issued the request, max 128 chars      |
+| `ccrSessionId`               | string  | Coding-assistant cloud session id, max 128 chars          |
+| `clientSurface`              | string  | Client surface (e.g., "claude-code-desktop"), max 64      |
+| `codingAssistantAccountUuid` | string  | Coding-assistant account UUID, max 100 chars              |
+| `entrypoint`                 | string  | How the assistant was launched (e.g., "sdk-ts"), max 64   |
+| `subscriptionTier`           | string  | Coding-assistant subscription tier (e.g., "pro"), max 100 |
+| `subscriberEmailSource`      | string  | How the subscriber email was sourced, max 20 chars        |
+| `operationSubtype`           | string  | Overrides the detected image/audio/video subtype          |
+| `billingSkipped`             | boolean | Marks the call as one Revenium should not bill            |
+| `skipReason`                 | string  | Why billing was skipped, one of the values below          |
+| `errorCode`                  | number  | HTTP status of a failed call, integer from 100 to 599     |
+| `squadId`                    | string  | Multi-agent squad the request belongs to, max 256 chars   |
+| `squadName`                  | string  | Display name of the squad, max 256 chars                  |
+| `squadRole`                  | string  | Role of the agent within the squad, max 256 chars         |
+| `agentVersion`               | string  | Agent build that issued the request, max 64 chars         |
+
+A job id, whether from `usageMetadata`, a `JobContext` or `REVENIUM_AGENTIC_JOB_ID`, must start with a letter or digit, contain only letters, digits, `.`, `_` and `-`, be at most 255 characters, and not be `types` or `conversion-funnel`. A job id outside this format is dropped with a warning naming the id and where it came from, and the next source is used: usage metadata, then the job context, then the environment variable. When no source has a valid job id, the record is sent without one and keeps the job name, type and version supplied with the rejected ids, in the same order. A fal queue job or OpenAI background response submitted with a rejected job id follows the same rules where its result is collected: it keeps the job name, type and version supplied with that id unless the collecting job context has a valid job id.
+
+`skipReason` accepts `FREE_TIER`, `RATE_LIMITED`, `QUOTA_EXCEEDED`, `CONTENT_POLICY_VIOLATION`, `CAPACITY_UNAVAILABLE` and `SERVICE_UNAVAILABLE`. A `skipReason` outside this list, a `billingSkipped` that is not a boolean or an `errorCode` outside 100 to 599 is dropped with a warning naming the field, and the record is still sent. `skipReason` only stops billing together with `billingSkipped: true`. When the provider refuses a call, the SDK sends the provider's message as `errorReason`, cut to 255 characters, and its HTTP status as `errorCode`, keeping your `errorCode` when the provider error has no status; it never sets `billingSkipped` or `skipReason` itself.
+
+`squadId`, `squadName`, `squadRole` and `agentVersion` are sent on chat, embedding, image, audio and video records, not on tool events. `agentVersion` comes from the call's metadata, then the `agentVersion` config key, then `REVENIUM_AGENT_VERSION`, and is left out when none is set. A squad field longer than 256 characters or an `agentVersion` longer than 64, either one empty or not a string, is dropped with a warning naming the field rather than cut, since a cut value names a different squad or build, and the record is still sent.
 
 `effort`, `promptId`, `promptLength`, `querySource`, `speed` and `subagentType` are sent only on chat and embedding records. `effort`, `speed` and `promptId` accept letters, digits, `_` and `-`; `querySource` and `subagentType` also accept `.` and `:`. A value outside these rules is dropped with a warning naming the field, and the record is still sent. The snake_case aliases `prompt_id`, `prompt_length`, `query_source` and `subagent_type` are also accepted.
 
-A field set to an empty string is sent as an empty string and overrides its environment-variable fallback, so `environment: ""` records an empty environment instead of `REVENIUM_ENVIRONMENT`. The same applies to `region`, `credentialAlias`, `traceType`, `traceName`, `ticketId`, `parentTransactionId` and `transactionName`. Omit the field to keep the fallback.
+`ccrSessionId`, `clientSurface`, `codingAssistantAccountUuid`, `entrypoint`, `subscriptionTier` and `subscriberEmailSource` follow the same rules: they are sent only on chat and embedding records, and a value outside its rule is dropped with a warning naming the field. `ccrSessionId` accepts letters, digits, `_` and `-`; `clientSurface` and `entrypoint` also accept `.`; the other three accept any non-empty text up to their length. The snake_case aliases `ccr_session_id`, `client_surface`, `coding_assistant_account_uuid`, `subscription_tier` and `subscriber_email_source` are also accepted.
+
+A field set to an empty string is sent as an empty string and overrides its environment-variable fallback, so `environment: ""` records an empty environment instead of `REVENIUM_ENVIRONMENT`. The same applies to `region`, `traceType`, `traceName`, `ticketId`, `parentTransactionId` and `transactionName`. Omit the field to keep the fallback.
+
+`credentialAlias`, or `REVENIUM_CREDENTIAL_ALIAS` when the call sets none, is sent as the subscriber credential name, `subscriber.credential.name`, on chat, embedding, image, audio and video records, and is the `credential` checked against cost controls before the call. It applies only when the subscriber has no `id` or `email`, since Revenium looks a credential up by name first and would otherwise link every subscriber to the credential of the first one that called, and a credential name or value you set is kept. Surrounding spaces are trimmed, `credentialAlias: ""` or a blank one turns the environment variable off for that call, one that is not a string is dropped with a warning, and an alias longer than 255 characters is dropped with a warning rather than cut, since a cut name would merge different credentials; the record is still sent. With strict ingestion on, register the alias as a credential in Revenium, or records carrying it are rejected.
 
 Accepted `operationSubtype` values, by operation type. Any other value is logged as a warning and ignored, and the detected subtype is sent instead. The earlier literals `speech_synthesis` and `audio_generation` are still accepted and sent as `tts` and `synthesis`:
 
@@ -665,16 +722,16 @@ Accepted `operationSubtype` values, by operation type. Any other value is logged
 
 Environment variables for distributed tracing and analytics:
 
-| Environment Variable             | Description                                                                |
-| -------------------------------- | -------------------------------------------------------------------------- |
-| `REVENIUM_ENVIRONMENT`           | Deployment environment (production, staging, development)                  |
-| `REVENIUM_REGION`                | Cloud region (auto-detected from AWS/Azure/GCP if not set)                 |
-| `REVENIUM_CREDENTIAL_ALIAS`      | Human-readable credential name                                             |
-| `REVENIUM_TRACE_TYPE`            | Categorical identifier (alphanumeric, hyphens, underscores, max 128 chars) |
-| `REVENIUM_TRACE_NAME`            | Human-readable label for trace instances (max 256 chars)                   |
-| `REVENIUM_PARENT_TRANSACTION_ID` | Parent transaction reference for distributed tracing                       |
-| `REVENIUM_TRANSACTION_NAME`      | Human-friendly operation label                                             |
-| `REVENIUM_RETRY_NUMBER`          | Retry attempt number (0 for first attempt)                                 |
+| Environment Variable             | Description                                                                                                                                                                                     |
+| -------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `REVENIUM_ENVIRONMENT`           | Deployment environment (production, staging, development)                                                                                                                                       |
+| `REVENIUM_REGION`                | Cloud region. When not set, read from `AWS_REGION`, `AWS_DEFAULT_REGION`, `AZURE_REGION`, `GCP_REGION` or `GOOGLE_CLOUD_REGION`, in that order, and last from the EC2 instance metadata service |
+| `REVENIUM_CREDENTIAL_ALIAS`      | Credential name sent as `subscriber.credential.name` when the call sets no subscriber id, email or credential (max 255 chars, see [Metadata Fields](#metadata-fields))                          |
+| `REVENIUM_TRACE_TYPE`            | Categorical identifier (alphanumeric, hyphens, underscores, max 128 chars)                                                                                                                      |
+| `REVENIUM_TRACE_NAME`            | Human-readable label for trace instances (max 256 chars)                                                                                                                                        |
+| `REVENIUM_PARENT_TRANSACTION_ID` | Parent transaction reference for distributed tracing                                                                                                                                            |
+| `REVENIUM_TRANSACTION_NAME`      | Human-friendly operation label                                                                                                                                                                  |
+| `REVENIUM_RETRY_NUMBER`          | Retry attempt number (0 for first attempt)                                                                                                                                                      |
 
 ## Cost Controls / Enforcement
 
@@ -688,16 +745,17 @@ A call is refused when either source reports a breach: the cost controls polled 
 | ----------------------------------- | ------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
 | `REVENIUM_METERING_API_KEY`         | Yes                 | Revenium API key (starts with `hak_` or `rev_`). The `_METERING_` infix is load-bearing.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                 |
 | `REVENIUM_TEAM_ID`                  | Yes for enforcement | Hashed team ID, or `reveniumTeamId` passed to `Initialize(config)`. If neither is set, the engine starts dormant (warns once, skips cost control fetch) and all provider calls pass through.                                                                                                                                                                                                                                                                                                                                                                             |
+| `REVENIUM_AGENT_VERSION`            | No                  | Agent build sent as `agentVersion` when neither the call nor the config sets one                                                                                                                                                                                                                                                                                                                                                                                                                                                                                         |
 | `REVENIUM_ENFORCEMENT_BASE_URL`     | No                  | Host base for the enforcement API (e.g. `https://api.revenium.ai`); the SDK appends the service path itself. Falls back to `REVENIUM_METERING_BASE_URL` when unset.                                                                                                                                                                                                                                                                                                                                                                                                      |
 | `REVENIUM_CB_POLL_INTERVAL_SECONDS` | No                  | Seconds between cost control refreshes. Default 30, minimum 5 (1 to 4 uses 5 and logs a warning), maximum 3600 (a larger value uses 3600). `0`, empty or anything that is not whole digits uses the default. Read when polling starts. Cached cost controls apply for at most 300s after the last successful refresh, whatever the interval: above 125 a single failed refresh lets calls pass through until the next success, above 250 the ±20% jitter alone can, and above 375 the cost controls lapse before every refresh and apply for only 300s of each interval. |
 
 ### How it works
 
-`Initialize()` (from `@revenium/middleware/openai`) calls `startEnforcementPolling()`, which boots a background poller on `/profitstream/v2/api/ai/enforcement-rules/{teamId}` every `REVENIUM_CB_POLL_INTERVAL_SECONDS` (30s by default) with ±20% jitter. Fetched cost controls are cached in memory; a `204 No Content` response caches an empty set. The first gated call after `Initialize()` waits for that first fetch to finish, for at most the 5s fetch timeout, so a breached `BLOCK` cost control applies from the first call; later calls do not wait, and the metered latency never includes this wait. Anthropic `messages.stream()` and `beta.messages.create()` return synchronously and cannot wait, so they are checked against whatever has loaded by then. Calling `Initialize()` or `Configure()` again refetches the cost controls, and the next gated call waits for that fetch. Without polling, the gate never waits. Code that calls `startEnforcementPolling()` and `enforcePreCallRules()` from the package root directly can `await waitForInitialRules()` before its first check for the same guarantee. Cached cost controls apply for at most 300s after the last successful fetch (`200` or `204`). A failed refresh leaves the cache untouched and logs a warning on every poll stating how many seconds ago the cost controls were refreshed and whether they are still blocking calls, no longer applied, or not loaded; a `4xx` warning also names the requested URL and status, and a `429` additionally backs polling off for the `Retry-After` window (capped at 60s), never shorter than the refresh interval. The poll timer is `unref`'d so it never prevents process exit.
+`Initialize()` (from `@revenium/middleware/openai`) calls `startEnforcementPolling()`, which boots a background poller on `/profitstream/v2/api/ai/enforcement-rules/{teamId}` every `REVENIUM_CB_POLL_INTERVAL_SECONDS` (30s by default) with ±20% jitter. Fetched cost controls are cached in memory; a `204 No Content` response caches an empty set. The first gated call after `Initialize()` waits for that first fetch to finish, for at most the 5s fetch timeout, so a breached `BLOCK` cost control applies from the first call; later calls do not wait, except the first call under an organization the poller has not loaded yet, or whose polling stopped after 300s without calls, which waits for that organization's fetch the same way. The metered latency never includes this wait. Anthropic `messages.stream()` and `beta.messages.create()` return synchronously and cannot wait, so they are checked against whatever has loaded by then. Calling `Initialize()` or `Configure()` again refetches the cost controls, and the next gated call waits for that fetch. Without polling, the gate never waits. Code that calls `startEnforcementPolling()` and `enforcePreCallRules()` from the package root directly can `await waitForInitialRules()` before its first check for the same guarantee. Cached cost controls apply for at most 300s after the last successful fetch (`200` or `204`). A failed refresh leaves the cache untouched and logs a warning on every poll stating how many seconds ago the cost controls were refreshed and whether they are still blocking calls, no longer applied, or not loaded; a `4xx` warning also names the requested URL and status, and a `429` additionally backs polling off for the `Retry-After` window (capped at 60s), never shorter than the refresh interval. The poll timer is `unref`'d so it never prevents process exit.
 
-Before every gated call, the middleware builds enforcement criteria from the request — `subscriberId` and `subscriberEmail` from `metadata.subscriber` (or the flat `subscriberId` / `subscriberEmail` fields on Google and LiteLLM), `credential` from the subscriber credential's alias name (its secret value is used only when no name field was supplied at all; on Google, `subscriberCredentialName`, then `subscriberCredential`), `model` from request params, `agent` and `taskType` from metadata, `productName` and `organizationName` from metadata (each falling back to its deprecated `*Id` spelling the way the metered record does), `provider` from the detected provider — and calls `enforcePreCallRules(criteria)`. The evaluator resolves the caller to the subscriber id and the normalized email, then:
+Before every gated call, the middleware builds enforcement criteria from the request — `subscriberId` and `subscriberEmail` from `metadata.subscriber` (or the flat `subscriberId` / `subscriberEmail` fields on Google and LiteLLM), `credential` from the subscriber credential's name, which is the credential alias whenever the metered record carries it (its secret value is used only when no name field was supplied at all; on Google, `subscriberCredentialName`, then `subscriberCredential`, then the credential alias), `model` from request params, `agent` and `taskType` from metadata, `productName` and `organizationName` from metadata (each falling back to its deprecated `*Id` spelling the way the metered record does), `agenticJobType` resolved as in the metered record (usage metadata, then the job context, then `REVENIUM_AGENTIC_JOB_TYPE`), `provider` from the detected provider — and calls `enforcePreCallRules(criteria)`. The evaluator resolves the caller to the subscriber id and the normalized email, then:
 
-- acts on a cost control only when its `filters[]` cover the call. Filter rows compose with AND, a row with no value constrains nothing, and a cost control with no filters covers every call. The dimensions the SDK evaluates are `MODEL`, `PROVIDER`, `AGENT`, `PRODUCT`, `TASK_TYPE`, `ORGANIZATION`, `SUBSCRIBER` and `CREDENTIAL`; `PROVIDER` compares ignoring letter case, `SUBSCRIBER` ignores case only when the caller supplied an email, and the rest compare exactly. A row the SDK cannot evaluate — any other dimension, including `DEPARTMENT` outside the department path below, or an operator outside `IS` / `IS_NOT` / `IN` / `CONTAINS` / `STARTS_WITH` / `ENDS_WITH` — makes the cost control cover nothing client-side and leaves it to the platform, which enforces it server-side regardless;
+- acts on a cost control only when its `filters[]` cover the call. Filter rows compose with AND, a row with no value constrains nothing, and a cost control with no filters covers every call. The dimensions the SDK evaluates are `MODEL`, `PROVIDER`, `AGENT`, `PRODUCT`, `TASK_TYPE`, `ORGANIZATION`, `SUBSCRIBER`, `CREDENTIAL` and `JOB_TYPE`; `PROVIDER` and `JOB_TYPE` compare ignoring letter case, `SUBSCRIBER` ignores case only when the caller supplied an email, and the rest compare exactly. A call without a job type matches a `JOB_TYPE` row that names a value only through `IS_NOT`. A row the SDK cannot evaluate — any other dimension, including `DEPARTMENT` outside the department path below, or an operator outside `IS` / `IS_NOT` / `IN` / `CONTAINS` / `STARTS_WITH` / `ENDS_WITH` — makes the cost control cover nothing client-side and leaves it to the platform, which enforces it server-side regardless;
 - on a per-person cost control (`groupBy` set), looks the caller up in `groupBreakdown` and acts only on their own row: someone who has not crossed the limit passes even while a teammate is blocked, and the error reports the blocked person's own figure. A grouped cost control the server sent no breakdown for (its metric is not cost) blocks nobody;
 - on a department-scoped cost control, acts only when the caller is named in `departmentBudgetBlocks`, reporting the balance from `departmentBudgetBlockBalances`. The server has already resolved the `DEPARTMENT` row by naming the caller, so that row is skipped and the cost control's other filter rows are applied as usual: a department cap scoped to one provider or model covers only that traffic;
 - on a team-wide cost control, skips it where `breached === false` and otherwise acts on the rule-level `currentValue`;
@@ -712,7 +770,7 @@ A `MODEL` or `PROVIDER` filter is matched against what the request asks for, bec
 
 ### Blocks reported on the metering reply
 
-Revenium can answer a metering record with `{"enforcement": {"action": "BLOCK", "ruleName": "...", "message": "..."}}` when the call it just metered crossed an active `BLOCK` cost control. The SDK then refuses later calls made under the same Revenium API key whose enforcement criteria are exactly the criteria of the metered call: same subscriber id, email (ignoring case and surrounding spaces), product, requested model, provider, agent, task type, organization and credential. A call that differs in any of them passes, and a call with no identity at all matches only other calls with no identity. The refusal throws `CostLimitExceeded` with the directive's `message` (or `Cost limit exceeded: <ruleName>` when the message is empty) before the provider is called.
+Revenium can answer a metering record with `{"enforcement": {"action": "BLOCK", "ruleName": "...", "message": "..."}}` when the call it just metered crossed an active `BLOCK` cost control. The SDK then refuses later calls made under the same Revenium API key whose enforcement criteria are exactly the criteria of the metered call: same subscriber id, email (ignoring case and surrounding spaces), product, requested model, provider, agent, task type, organization, credential and job type (ignoring case). A call that differs in any of them passes, and a call with no identity at all matches only other calls with no identity. The job type separates blocks for every cost control, including one without a `JOB_TYPE` filter: a call with another job type passes until the next poll reports the breach or its own metering reply carries the block. The refusal throws `CostLimitExceeded` with the directive's `message` (or `Cost limit exceeded: <ruleName>` when the message is empty) before the provider is called.
 
 The block is lifted by whichever comes first:
 
@@ -785,7 +843,58 @@ try {
 
 `shadowMode: true` on any cost control (including `action: BLOCK`) downgrades it to observation-only for the SDK — the cost control is logged at `warn` level via the configured logger but never throws. This matches the Go SDK semantics so a cost control can be safely rolled out in shadow mode before flipping to enforcement.
 
+### Checking which limits apply
+
+`getEnforcementCoverage` asks Revenium which cost controls and alerts apply to one person or one department, which of them block right now and who can change them. It is a diagnostic read: the SDK never calls it on its own and it plays no part in blocking a call. It uses the same `reveniumTeamId` and base URL as enforcement polling.
+
+The read needs an API key with read access to cost controls. Revenium refuses a metering-only key, the kind `REVENIUM_METERING_API_KEY` usually holds, with `403`, so pass a read key as `apiKey` in the second argument. Without it the configured key is sent.
+
+```ts
+import { CostLimitExceeded, getEnforcementCoverage } from "@revenium/middleware";
+
+try {
+  await client
+    .chat()
+    .completions()
+    .create(request, { subscriber: { id: "alice@example.com" } });
+} catch (err) {
+  if (!(err instanceof CostLimitExceeded)) throw err;
+  const coverage = await getEnforcementCoverage(
+    { subscriber: "alice@example.com" },
+    { apiKey: readApiKey },
+  );
+  console.warn(coverage.verdict.state, coverage.verdict.blockingRules);
+}
+```
+
+Pass `departmentId` instead of `subscriber` to read a department. The people blocked in it come in pages of `blockedNow.limit`; send `blockedNow.nextOffset` back as `blockedNowOffset` to read the next page, until it is `null`:
+
+```ts
+const page = await getEnforcementCoverage(
+  { departmentId: 173, blockedNowOffset: 25 },
+  { apiKey: readApiKey },
+);
+console.log(page.blockedNow?.first, page.blockedNow?.nextOffset);
+```
+
+`rule` takes a rule's hashed id, such as `mN3xpQz`, taken from `verdict.blockingRules[].ruleId` or `stack[].ruleId` of an earlier read. It is not `CostLimitExceeded.ruleId`, a string holding the numeric rule id that is empty when the block came from a metering reply; in that case omit `rule` and match `CostLimitExceeded.ruleName` against `stack[].name`. When that rule applies but your key may not see it, `linkedRuleHidden` is `true`.
+
+The response JSON is returned whole. `EnforcementCoverage` types its core (`subject`, `verdict`, `stack`, `blockedNow`, `whoCanHelp`, `linkedRuleHidden`) with enum fields as `string`, so values added in later releases still read; the other fields are present at runtime without a type.
+
+Each read does several lookups on the Revenium side and comes back with `Cache-Control: no-store`, so call it on demand to diagnose a block, not on every request.
+
+A response outside `2xx` rejects with `ReveniumApiError`, whose `statusCode` carries the HTTP status and `responseBody` the body. A `403` comes from a key without read access to cost controls, such as a metering-only key, from Check limits not being enabled for the team, or from a key that may not read that person or department. A network failure or timeout rejects with the `fetch` error, and a `2xx` body that is not JSON with the parse error. When the SDK is not configured or has no team id, the call rejects with a configuration error and sends nothing.
+
 ## Jobs API
+
+The Jobs API needs a write key (`rev_sk_`). Revenium refuses a metering key (`rev_mk_`), the kind `REVENIUM_METERING_API_KEY` usually holds, so set `REVENIUM_WRITE_API_KEY` or pass `reveniumWriteApiKey` in config; job and outcome calls send it instead of the metering key. A call that would send a `rev_mk_` key rejects with a configuration error before any request is sent.
+
+```bash
+REVENIUM_WRITE_API_KEY=rev_sk_your_write_key
+REVENIUM_TEAM_ID=your_team_id
+```
+
+The Jobs API and `JobContext` read `REVENIUM_WRITE_API_KEY`, `REVENIUM_TEAM_ID` and `REVENIUM_METERING_BASE_URL` from the environment itself, including `.env.local` and `.env`, which the first job call or `JobContext` loads into `process.env`, so a service that only reports outcomes does not need to initialize a provider.
 
 ### Reporting an Outcome
 
@@ -841,6 +950,95 @@ for (const entry of history) {
 }
 ```
 
+### Outcome Metrics
+
+```typescript
+import { listJobOutcomeMetrics } from "@revenium/middleware";
+
+let page = 0;
+let totalPages = 1;
+while (page < totalPages) {
+  const result = await listJobOutcomeMetrics("loan-app-123", {
+    page,
+    size: 100,
+    apiKey: readApiKey,
+  });
+  for (const metric of result.content) {
+    console.log(`${metric.key}=${metric.value} (${metric.provenance}, active: ${metric.active})`);
+  }
+  totalPages = result.page.totalPages;
+  page = result.page.number + 1;
+}
+```
+
+Each call returns one page of the outcome metric values recorded for the job, with `size` up to `100`. A corrected value stays in the list with `active: false`; use `recordedAt` and `active` to pair it with its correction, since a correction is not guaranteed to list after the value it replaced. Read the pages after writes to the job have stopped, because a value recorded between two page reads can repeat or go missing. `value` is a JavaScript number, so a value with more than 15 significant digits loses precision.
+
+The read needs an API key with read or write scope (`rev_rk_` or `rev_sk_`), so pass a read key as `apiKey` or set `REVENIUM_WRITE_API_KEY`; without `apiKey` the write key is sent, and `reveniumApiKey` when no write key is set. A metering-only key (`rev_mk_`) is refused before the request is sent. Without Revenium configured, the read goes to the base URL in `REVENIUM_METERING_BASE_URL` or `REVENIUM_BASE_URL`. A response outside `2xx` rejects with `ReveniumApiError`, carrying `statusCode` and `responseBody`; for a `403` the message names the key scope first and then a key that cannot view the team, and a `404` means the job or the team was not found. Requires Revenium platform v2.30.0 or later.
+
+### Job Type Economics, Baselines and Facts
+
+```typescript
+import {
+  upsertJobTypeEconomics,
+  getJobTypeEconomics,
+  createJobTypeBaseline,
+  listJobTypeBaselines,
+  appendJobOutcomeMetrics,
+  appendJobTypePeriodFacts,
+} from "@revenium/middleware";
+
+await upsertJobTypeEconomics("invoice-processing", {
+  unitMetricKey: "invoices_processed",
+  unitLabel: "invoice",
+  metrics: [
+    {
+      key: "invoices_processed",
+      type: "COUNT",
+      direction: "HIGHER_IS_BETTER",
+      aggregation: "SUM",
+      resolution: "PER_JOB",
+    },
+  ],
+  monetization: {
+    metricKey: "invoices_processed",
+    valuePerUnit: 4.25,
+    currency: "USD",
+    category: "COST_AVOIDED",
+    basis: "REALIZED",
+  },
+});
+const economics = await getJobTypeEconomics("invoice-processing");
+
+await createJobTypeBaseline("invoice-processing", {
+  costPerUnit: 12,
+  minutesPerUnit: 18,
+  currency: "USD",
+  effectiveFrom: "2026-10-01T00:00:00Z",
+});
+const baselines = await listJobTypeBaselines("invoice-processing");
+
+await appendJobOutcomeMetrics("loan-app-123", [
+  { key: "hours_saved", value: 1.5, provenance: "MEASURED" },
+]);
+
+await appendJobTypePeriodFacts("invoice-processing", [
+  {
+    periodStart: "2026-10-01T00:00:00Z",
+    periodEnd: "2026-11-01T00:00:00Z",
+    dimensionKey: "region",
+    dimensionValue: "emea",
+    key: "invoices_processed",
+    value: 380,
+    provenance: "ATTESTED",
+    reason: "Month-end close",
+  },
+]);
+```
+
+`upsertJobTypeEconomics` registers what one unit of work is worth for a job type and replaces the previous definition; `getJobTypeEconomics` returns it with the current baseline. `createJobTypeBaseline` adds a new version of the manual process the job type replaces, and `listJobTypeBaselines` returns every version. `appendJobOutcomeMetrics` adds outcome metric values to one job after its outcome was reported, and `appendJobTypePeriodFacts` adds numbers for a whole period, such as a month of attested figures. A metric or fact that replaces a value already recorded needs a `reason`; Revenium rejects it otherwise. `reportJobOutcome` and `amendJobOutcome` also accept `metrics` and `outcomeReason`, and `amendJobOutcome` takes `expectedEntityVersion` to refuse the change when the job moved since you read it.
+
+Every call takes an optional last argument `{ teamId, apiKey }`. They send the write key like the other job calls; the two reads, `getJobTypeEconomics` and `listJobTypeBaselines`, also accept a read key (`rev_rk_`) passed as `apiKey`. A response outside `2xx` rejects with `ReveniumApiError`, carrying `statusCode` and `responseBody`.
+
 ### Using JobContext
 
 ```typescript
@@ -868,6 +1066,7 @@ await ctx.amendOutcome({ reason: "Value correction", outcomeValue: 175 });
 | Variable                     | Required | Description                                                                       |
 | ---------------------------- | -------- | --------------------------------------------------------------------------------- |
 | `REVENIUM_METERING_API_KEY`  | Yes      | Revenium API key (starts with `hak_` or `rev_`)                                   |
+| `REVENIUM_WRITE_API_KEY`     | Jobs API | Write key (`rev_sk_`) for job and outcome calls; metering keys are refused there  |
 | `REVENIUM_METERING_BASE_URL` | No       | Revenium API endpoint (default: `https://api.revenium.ai`)                        |
 | `REVENIUM_DEBUG`             | No       | Enable debug logging (`true`/`false`)                                             |
 | `REVENIUM_PRINT_SUMMARY`     | No       | Terminal summary (`true`, `human`, `json`, `false`)                               |
@@ -878,23 +1077,25 @@ await ctx.amendOutcome({ reason: "Value correction", outcomeValue: 175 });
 
 `Initialize(config)` and `Configure(config)` for OpenAI, Perplexity and fal.ai accept the settings below. A value passed in code wins over the environment variable; a key left out, or set to `undefined`, is read from the environment, including `.env.local` and `.env` in the working directory, which are loaded into `process.env` on the first `Initialize()`.
 
-| Config key                                  | Environment variable                                                        | Notes                                                                                                                                                                                                                                                                       |
-| ------------------------------------------- | --------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `reveniumApiKey`                            | `REVENIUM_METERING_API_KEY` (or `REVENIUM_API_KEY`)                         |                                                                                                                                                                                                                                                                             |
-| `reveniumBaseUrl`                           | `REVENIUM_METERING_BASE_URL` (or `REVENIUM_BASE_URL`)                       | Default `https://api.revenium.ai`                                                                                                                                                                                                                                           |
-| `reveniumTeamId` (`teamId` on fal.ai)       | `REVENIUM_TEAM_ID`                                                          | Turns on cost controls (OpenAI) and cost display in the terminal summary. Not read from the environment for either when `reveniumApiKey` differs from `REVENIUM_METERING_API_KEY`; the jobs and outcomes API still falls back to `REVENIUM_TEAM_ID`, so pass `teamId` there |
-| `reveniumEnforcementBaseUrl`                | `REVENIUM_ENFORCEMENT_BASE_URL`                                             | OpenAI only, the only provider that enforces cost controls. Not read from the environment when `reveniumApiKey` differs from `REVENIUM_METERING_API_KEY`                                                                                                                    |
-| `printSummary`                              | `REVENIUM_PRINT_SUMMARY`                                                    |                                                                                                                                                                                                                                                                             |
-| `capturePrompts`                            | `REVENIUM_CAPTURE_PROMPTS`                                                  |                                                                                                                                                                                                                                                                             |
-| `maxPromptSize`                             | `REVENIUM_MAX_PROMPT_SIZE`                                                  | The variable is read on each call when the config leaves the key out                                                                                                                                                                                                        |
-| `debug`                                     | `REVENIUM_DEBUG`                                                            | Either one turns debug logging on; the variable is read on each log call                                                                                                                                                                                                    |
-| `failSilent`, `maxRetries`, `bufferMaxSize` | none                                                                        | Code only. fal.ai `Initialize()` without config reads `failSilent` from `REVENIUM_FAIL_SILENT`                                                                                                                                                                              |
-| `openaiApiKey`                              | `OPENAI_API_KEY`                                                            | OpenAI only, read by the OpenAI client                                                                                                                                                                                                                                      |
-| `azure`                                     | `AZURE_OPENAI_API_KEY`, `AZURE_OPENAI_ENDPOINT`, `AZURE_OPENAI_API_VERSION` | OpenAI only. Read from the environment only by `Initialize()` without config; when you pass config, pass `azure` to route calls to Azure                                                                                                                                    |
-| `perplexityApiKey`                          | `PERPLEXITY_API_KEY`                                                        | Perplexity only                                                                                                                                                                                                                                                             |
-| `perplexityBaseUrl`                         | `PERPLEXITY_API_BASE_URL`                                                   | Perplexity only, default `https://api.perplexity.ai`                                                                                                                                                                                                                        |
-| `falApiKey`                                 | `FAL_KEY`                                                                   | fal.ai only, read by the fal.ai client                                                                                                                                                                                                                                      |
-| `organizationName`, `organizationId`        | `REVENIUM_ORGANIZATION_NAME`, `REVENIUM_ORGANIZATION_ID`                    | fal.ai only. Read from the environment only by `Initialize()` without config                                                                                                                                                                                                |
+| Config key                                  | Environment variable                                                        | Notes                                                                                                                                                                                                                                       |
+| ------------------------------------------- | --------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `reveniumApiKey`                            | `REVENIUM_METERING_API_KEY` (or `REVENIUM_API_KEY`)                         |                                                                                                                                                                                                                                             |
+| `reveniumWriteApiKey`                       | `REVENIUM_WRITE_API_KEY`                                                    | Sent by the Jobs API instead of `reveniumApiKey`. Not read from the environment when `reveniumApiKey` is set and differs from `REVENIUM_METERING_API_KEY`, including when that variable is unset                                            |
+| `reveniumBaseUrl`                           | `REVENIUM_METERING_BASE_URL` (or `REVENIUM_BASE_URL`)                       | Default `https://api.revenium.ai`                                                                                                                                                                                                           |
+| `reveniumTeamId` (`teamId` on fal.ai)       | `REVENIUM_TEAM_ID`                                                          | Turns on cost controls (OpenAI) and cost display in the terminal summary. Not read from the environment for cost controls, the terminal summary or the jobs and outcomes API when `reveniumApiKey` differs from `REVENIUM_METERING_API_KEY` |
+| `reveniumEnforcementBaseUrl`                | `REVENIUM_ENFORCEMENT_BASE_URL`                                             | OpenAI only, the only provider that enforces cost controls. Not read from the environment when `reveniumApiKey` differs from `REVENIUM_METERING_API_KEY`                                                                                    |
+| `printSummary`                              | `REVENIUM_PRINT_SUMMARY`                                                    |                                                                                                                                                                                                                                             |
+| `capturePrompts`                            | `REVENIUM_CAPTURE_PROMPTS`                                                  |                                                                                                                                                                                                                                             |
+| `maxPromptSize`                             | `REVENIUM_MAX_PROMPT_SIZE`                                                  | The variable is read on each call when the config leaves the key out                                                                                                                                                                        |
+| `agentVersion`                              | `REVENIUM_AGENT_VERSION`                                                    | Sent as `agentVersion` when the call sets none; the variable is read on each call when the config leaves the key out                                                                                                                        |
+| `debug`                                     | `REVENIUM_DEBUG`                                                            | Either one turns debug logging on; the variable is read on each log call                                                                                                                                                                    |
+| `failSilent`, `maxRetries`, `bufferMaxSize` | none                                                                        | Code only. fal.ai `Initialize()` without config reads `failSilent` from `REVENIUM_FAIL_SILENT`. Anthropic with `failSilent: false`: see [Anthropic](#anthropic)                                                                             |
+| `openaiApiKey`                              | `OPENAI_API_KEY`                                                            | OpenAI only, read by the OpenAI client                                                                                                                                                                                                      |
+| `azure`                                     | `AZURE_OPENAI_API_KEY`, `AZURE_OPENAI_ENDPOINT`, `AZURE_OPENAI_API_VERSION` | OpenAI only. Read from the environment only by `Initialize()` without config; when you pass config, pass `azure` to route calls to Azure                                                                                                    |
+| `perplexityApiKey`                          | `PERPLEXITY_API_KEY`                                                        | Perplexity only                                                                                                                                                                                                                             |
+| `perplexityBaseUrl`                         | `PERPLEXITY_API_BASE_URL`                                                   | Perplexity only, default `https://api.perplexity.ai`                                                                                                                                                                                        |
+| `falApiKey`                                 | `FAL_KEY`                                                                   | fal.ai only, read by the fal.ai client                                                                                                                                                                                                      |
+| `organizationName`, `organizationId`        | `REVENIUM_ORGANIZATION_NAME`, `REVENIUM_ORGANIZATION_ID`                    | fal.ai only. Read from the environment only by `Initialize()` without config                                                                                                                                                                |
 
 `setConfig()` applies the config exactly as given and reads nothing from the environment.
 
@@ -965,14 +1166,15 @@ Settings the client leaves out fall back to the process configuration, so a clie
 
 Supported per client: OpenAI, Azure OpenAI, Perplexity and fal.ai.
 
+Cost controls follow the organization each call runs under. Once polling is on, the SDK loads the cost controls of every organization a call runs under (its API key, team id and enforcement host) and checks each call only against its own organization's cost controls. An organization no call has used for 300s stops being polled, and its next call waits for its fetch again. A per-organization client is checked only when it carries its own `reveniumTeamId`; without one, only a `BLOCK` directive on a metering reply refuses its calls. That directive is kept per Revenium API key, so it only refuses calls made under the key the record was metered with.
+
 Process-wide, and therefore following the last `Initialize()`/`Configure()` call:
 
 - **Anthropic** — the SDK is instrumented by patching the shared `Messages` prototype, so one key per process.
 - **Google GenAI and Google Vertex AI**, and the **LiteLLM** proxy.
-- **Cost controls / enforcement** — rules are polled under the process configuration, and those rules decide every call, including calls made through a per-organization client. A `BLOCK` directive on a metering reply is kept per Revenium API key, so it only refuses calls made under the key the record was metered with.
 - **Jobs and outcomes API** — outcomes are reported under the process configuration.
 - **Outage buffer** — one buffer holds the records of every client, sized by the process configuration, so a `bufferMaxSize` passed to a per-organization client is ignored.
-- **Tool metering** — `meterTool()` and `reportToolCall()` are not bound to a client. They report under the configuration of the call they run inside, and under the process configuration when there is none.
+- **Tool metering** — `meterTool()` and `reportToolCall()` are not bound to a client. They report under the configuration of the call they run inside, under the process configuration when there is none, and under `REVENIUM_METERING_API_KEY` and `REVENIUM_METERING_BASE_URL` from the environment when no provider was initialized.
 
 ## Troubleshooting
 

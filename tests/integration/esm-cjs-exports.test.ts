@@ -1,20 +1,42 @@
-import { execFileSync } from "child_process";
+import { execFileSync, spawnSync } from "child_process";
 import {
   cpSync,
-  existsSync,
   mkdirSync,
   mkdtempSync,
   readFileSync,
   rmSync,
+  symlinkSync,
   writeFileSync,
 } from "fs";
 import { tmpdir } from "os";
-import { join } from "path";
+import { dirname, join } from "path";
 import { pathToFileURL } from "url";
 
 const ROOT = join(__dirname, "../..");
 const distCjs = join(ROOT, "dist/cjs");
 const distEsm = join(ROOT, "dist/esm");
+
+interface PackageManifest {
+  name: string;
+  exports: Record<string, { import: { default: string }; require: { default: string } }>;
+}
+
+const pkg: PackageManifest = JSON.parse(readFileSync(join(ROOT, "package.json"), "utf-8"));
+
+const IMPORT_TIMEOUT_MS = 15_000;
+
+const EXPORTED_SUBPATHS = [
+  ".",
+  "./openai",
+  "./anthropic",
+  "./google/genai",
+  "./google/vertex",
+  "./perplexity",
+  "./litellm",
+  "./fal",
+  "./tools",
+  "./webhooks",
+];
 
 interface InstalledPackageRun {
   dist: string;
@@ -76,33 +98,42 @@ function loadEnvKeyFromCjs(envFileDir: string, workingDir: string): string {
   });
 }
 
-describe("CJS exports", () => {
-  const cjsPaths = [
-    "openai/index.js",
-    "anthropic/index.js",
-    "litellm/index.js",
-    "perplexity/index.js",
-    "google/genai/index.js",
-    "google/vertex/index.js",
-    "_core/tool-metering/index.js",
-  ];
+function stderrOfInstalledAppImport(specifier: string): string {
+  const app = mkdtempSync(join(tmpdir(), "revenium-esm-import-"));
 
-  it.each(cjsPaths)("dist/cjs/%s is requireable", (path) => {
-    const fullPath = join(distCjs, path);
-    if (!existsSync(fullPath)) {
-      return;
+  try {
+    const installedPackage = join(app, "node_modules", pkg.name);
+    mkdirSync(dirname(installedPackage), { recursive: true });
+    symlinkSync(ROOT, installedPackage, "junction");
+
+    const { status, signal, error, stderr } = spawnSync(
+      process.execPath,
+      ["--input-type=module", "-e", `await import(${JSON.stringify(specifier)})`],
+      { cwd: app, encoding: "utf-8", env: { PATH: process.env.PATH }, timeout: IMPORT_TIMEOUT_MS },
+    );
+    if (error) {
+      throw error;
     }
+    if (status !== 0) {
+      throw new Error(
+        `Importing ${specifier} exited with status ${status} and signal ${signal}\n${stderr}`,
+      );
+    }
+    return stderr;
+  } finally {
+    rmSync(app, { recursive: true, force: true });
+  }
+}
 
-    const mod = require(fullPath);
+describe("CJS exports", () => {
+  it.each(EXPORTED_SUBPATHS)("%s require target is requireable", (subpath) => {
+    const mod = require(join(ROOT, pkg.exports[subpath].require.default));
     expect(mod).toBeDefined();
     expect(typeof mod).toBe("object");
   });
 
   it("openai CJS exports expected names", () => {
-    const fullPath = join(distCjs, "openai/index.js");
-    if (!existsSync(fullPath)) return;
-
-    const mod = require(fullPath);
+    const mod = require(join(ROOT, pkg.exports["./openai"].require.default));
     expect(mod.ReveniumOpenAI).toBeDefined();
     expect(mod.Initialize).toBeDefined();
     expect(mod.trackUsageAsync).toBeDefined();
@@ -110,20 +141,11 @@ describe("CJS exports", () => {
   });
 });
 
-describe("ESM distribution files exist", () => {
-  const esmPaths = [
-    "openai/index.js",
-    "anthropic/index.js",
-    "litellm/index.js",
-    "perplexity/index.js",
-    "google/genai/index.js",
-    "google/vertex/index.js",
-    "_core/tool-metering/index.js",
-  ];
-
-  it.each(esmPaths)("dist/esm/%s exists", (path) => {
-    const fullPath = join(distEsm, path);
-    expect(existsSync(fullPath)).toBe(true);
+describe("ES module build", () => {
+  it.each(EXPORTED_SUBPATHS)("%s imports by package name from an ES module app", (subpath) => {
+    expect(stderrOfInstalledAppImport(pkg.name + subpath.slice(1))).not.toContain(
+      "MODULE_TYPELESS_PACKAGE_JSON",
+    );
   });
 });
 
@@ -148,22 +170,10 @@ describe("CJS .env loading", () => {
 });
 
 describe("package.json exports map", () => {
-  it("defines all expected entry points", () => {
-    const pkg = JSON.parse(readFileSync(join(ROOT, "package.json"), "utf-8"));
+  it("defines exactly the tested entry points", () => {
+    expect(Object.keys(pkg.exports).sort()).toEqual([...EXPORTED_SUBPATHS].sort());
 
-    const expectedEntries = [
-      ".",
-      "./openai",
-      "./anthropic",
-      "./google/genai",
-      "./google/vertex",
-      "./perplexity",
-      "./litellm",
-      "./tools",
-    ];
-
-    for (const entry of expectedEntries) {
-      expect(pkg.exports[entry]).toBeDefined();
+    for (const entry of EXPORTED_SUBPATHS) {
       expect(pkg.exports[entry].import).toBeDefined();
       expect(pkg.exports[entry].require).toBeDefined();
     }

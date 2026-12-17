@@ -4,7 +4,14 @@ import {
   buildAudioPayload,
   buildVideoPayload,
   PayloadParams,
+  type VideoPayloadExtra,
 } from "../../../src/_core/metering/payload-builder";
+import {
+  readInferenceGeo,
+  readPriorityTier,
+  readServiceTier,
+  readTemperature,
+} from "../../../src/_core/metering/provider-call-fields";
 import {
   AUDIO_OPERATION_SUBTYPES,
   IMAGE_OPERATION_SUBTYPES,
@@ -13,7 +20,13 @@ import {
   type VideoOperationSubtype,
 } from "../../../src/_core/metering/operation-subtype";
 import { resetRegionCache } from "../../../src/_core/metadata/trace-fields";
-import { ReveniumPayload, UsageMetadata } from "../../../src/_core/types/index";
+import { getErrorStatus } from "../../../src/_core/resilience/error-handler";
+import {
+  Credential,
+  ReveniumPayload,
+  Subscriber,
+  UsageMetadata,
+} from "../../../src/_core/types/index";
 
 const ENV_KEYS = [
   "REVENIUM_ENVIRONMENT",
@@ -28,8 +41,10 @@ const ENV_KEYS = [
   "NODE_ENV",
   "DEPLOYMENT_ENV",
   "AWS_REGION",
+  "AWS_DEFAULT_REGION",
   "AZURE_REGION",
   "GCP_REGION",
+  "GOOGLE_CLOUD_REGION",
 ];
 
 let savedEnv: Record<string, string | undefined>;
@@ -150,7 +165,8 @@ describe("buildPayload precedence", () => {
     expect(payload.retryNumber).toBe(5);
     expect(payload.parentTransactionId).toBe("user-parent-txn");
     expect(payload.transactionName).toBe("user-txn-name");
-    expect(payload.credentialAlias).toBe("user-alias");
+    expect(payload.subscriber).toEqual({ credential: { name: "user-alias" } });
+    expect(payload).not.toHaveProperty("credentialAlias");
     expect(payload.traceType).toBe("user-trace-type");
     expect(payload.traceName).toBe("user-trace-name");
     expect(payload.ticketId).toBe("FRONT-123");
@@ -180,7 +196,8 @@ describe("buildPayload precedence", () => {
 
     expect(payload.environment).toBe("staging");
     expect(payload.retryNumber).toBe(1);
-    expect(payload.credentialAlias).toBe("env-alias");
+    expect(payload.subscriber).toEqual({ credential: { name: "env-alias" } });
+    expect(payload).not.toHaveProperty("credentialAlias");
     expect(payload.ticketId).toBe("BACK-456");
   });
 
@@ -221,6 +238,140 @@ describe("buildPayload precedence", () => {
     expect(payload.operationSubtype).toBe("function_call");
     expect(payload.environment).toBeUndefined();
     expect(payload.region).toBeUndefined();
+  });
+
+  const providerFields = {
+    temperature: 0.2,
+    systemFingerprint: "fp_p",
+    inferenceGeo: "us",
+    modelHost: "bedrock",
+  };
+
+  it("carries the fields read from the provider call when the caller sets none", async () => {
+    const payload = await buildPayload(createParams({ providerFields }));
+
+    expect(payload).toMatchObject(providerFields);
+  });
+
+  it("lets the caller's usage metadata win over the fields read from the provider call", async () => {
+    const payload = await buildPayload(
+      createParams({
+        providerFields,
+        usageMetadata: { temperature: 0.9, modelHost: "vertex", inferenceGeo: "eu" },
+      }),
+    );
+
+    expect(payload).toMatchObject({
+      temperature: 0.9,
+      modelHost: "vertex",
+      inferenceGeo: "eu",
+      systemFingerprint: "fp_p",
+    });
+  });
+
+  it("keeps a zero provider temperature over an explicit undefined caller temperature", async () => {
+    const payload = await buildPayload(
+      createParams({
+        providerFields: { temperature: 0 },
+        usageMetadata: { temperature: undefined },
+      }),
+    );
+
+    expect(payload.temperature).toBe(0);
+  });
+
+  it("drops a caller inference geography the backend would reject and keeps the provider's", async () => {
+    const payload = await buildPayload(
+      createParams({ providerFields, usageMetadata: { inferenceGeo: "US East" } }),
+    );
+
+    expect(payload.inferenceGeo).toBe("us");
+  });
+
+  it("leaves out of the wire payload the provider fields the call did not report", async () => {
+    const payload = await buildPayload(createParams({ providerFields: { temperature: 0.5 } }));
+    const wirePayload = JSON.parse(JSON.stringify(payload));
+
+    expect(wirePayload.temperature).toBe(0.5);
+    expect(wirePayload).not.toHaveProperty("modelHost");
+  });
+
+  it("lets the caller's usage metadata served tier win over the tier read from the provider call", async () => {
+    const payload = await buildPayload(
+      createParams({
+        providerFields: { requestedServiceTier: "flex", actualServiceTier: "flex" },
+        usageMetadata: { actualServiceTier: "priority" },
+      }),
+    );
+
+    expect(payload).toMatchObject({ requestedServiceTier: "flex", actualServiceTier: "priority" });
+  });
+
+  it.each([[""], [null]])(
+    "keeps the tiers read from the provider call when usage metadata sets them to %p",
+    async (tier) => {
+      const payload = await buildPayload(
+        createParams({
+          providerFields: { requestedServiceTier: "flex", actualServiceTier: "priority" },
+          usageMetadata: { requestedServiceTier: tier as never, actualServiceTier: tier as never },
+        }),
+      );
+
+      expect(payload).toMatchObject({
+        requestedServiceTier: "flex",
+        actualServiceTier: "priority",
+      });
+    },
+  );
+});
+
+describe("readServiceTier", () => {
+  it.each([
+    ["flex", "flex"],
+    ["", undefined],
+    [null, undefined],
+    [1, undefined],
+  ])("reads %p as %p", (value, expected) => {
+    expect(readServiceTier(value)).toBe(expected);
+  });
+});
+
+describe("readPriorityTier", () => {
+  it.each([
+    ["best_effort", "best_effort"],
+    ["on_demand", "on_demand"],
+    ["committed", "committed"],
+    ["commited", undefined],
+    [undefined, undefined],
+  ])("reads %p as %p", (value, expected) => {
+    expect(readPriorityTier(value)).toBe(expected);
+  });
+});
+
+describe("readTemperature", () => {
+  it.each([
+    [0, 0],
+    [1.2, 1.2],
+    ["0.5", undefined],
+    [Number.NaN, undefined],
+    [null, undefined],
+    [undefined, undefined],
+  ])("reads %p as %p", (value, expected) => {
+    expect(readTemperature(value)).toBe(expected);
+  });
+});
+
+describe("readInferenceGeo", () => {
+  it.each([
+    ["us", "us"],
+    ["us_east-1", "us_east-1"],
+    ["", undefined],
+    ["US East", undefined],
+    ["a".repeat(17), undefined],
+    [null, undefined],
+    [1, undefined],
+  ])("reads %p as %p", (value, expected) => {
+    expect(readInferenceGeo(value)).toBe(expected);
   });
 });
 
@@ -491,7 +642,7 @@ describe("multimodal operationSubtype", () => {
       "GOOGLE_VERTEX_AI",
       "revenium-google-node",
       undefined,
-      { videoDurationSeconds: 8, failed: true },
+      { videoDurationSeconds: 8, failure: "FAILED" },
     );
 
     expect(payload.stopReason).toBe("ERROR");
@@ -645,6 +796,100 @@ describe("pricing fields at the top level", () => {
   });
 });
 
+describe("video record top-level fields", () => {
+  const buildVideoWith = (extra: VideoPayloadExtra) =>
+    buildVideoPayload(
+      "generation",
+      { model: "veo-001" },
+      Date.now() - 1000,
+      1000,
+      "Google",
+      "GOOGLE_VERTEX_AI",
+      "revenium-google-node",
+      undefined,
+      extra,
+    );
+
+  it("sends the requested length, job id, async flag and completion status at the top level of a video record", () => {
+    const payload = buildVideoWith({
+      videoDurationSeconds: 8,
+      requestedDurationSeconds: 8,
+      frameRate: 24,
+      asyncJobId: "operations/op-1",
+    });
+
+    expect(payload.requestedDurationSeconds).toBe(8);
+    expect(payload.videoJobId).toBe("operations/op-1");
+    expect(payload.asyncOperation).toBe(true);
+    expect(payload.completionStatus).toBe("SUCCESS");
+    expect(payload.stopReason).toBe("END");
+    expect(payload.durationSeconds).toBe(8);
+  });
+
+  it("keeps the requested length on a failed video while billing zero seconds", () => {
+    const payload = buildVideoWith({
+      videoDurationSeconds: 8,
+      requestedDurationSeconds: 8,
+      asyncJobId: "operations/op-1",
+      failure: "FAILED",
+    });
+
+    expect(payload.durationSeconds).toBe(0);
+    expect(payload.requestedDurationSeconds).toBe(8);
+    expect(payload.completionStatus).toBe("FAILED");
+    expect(payload.stopReason).toBe("ERROR");
+  });
+
+  it("marks a video whose polling timed out as a partial timeout while billing zero seconds", () => {
+    const payload = buildVideoWith({
+      videoDurationSeconds: 8,
+      requestedDurationSeconds: 8,
+      asyncJobId: "operations/op-1",
+      failure: "PARTIAL_TIMEOUT",
+    });
+
+    expect(payload.durationSeconds).toBe(0);
+    expect(payload.completionStatus).toBe("PARTIAL_TIMEOUT");
+    expect(payload.stopReason).toBe("ERROR");
+  });
+
+  it("omits the completion status of a video whose outcome was never observed while billing zero seconds", () => {
+    const payload = buildVideoWith({
+      videoDurationSeconds: 8,
+      requestedDurationSeconds: 8,
+      asyncJobId: "operations/op-1",
+      failure: "UNCONFIRMED",
+    });
+
+    expect(payload.durationSeconds).toBe(0);
+    expect(payload.stopReason).toBe("ERROR");
+    expect(payload.videoJobId).toBe("operations/op-1");
+    expect(payload.completionStatus).toBeUndefined();
+  });
+
+  it("keeps the requested frame rate only in the attributes", () => {
+    const payload = buildVideoWith({ videoDurationSeconds: 8, frameRate: 24 });
+
+    expect(payload.attributes?.frame_rate).toBe(24);
+    expect(payload).not.toHaveProperty("fps");
+  });
+
+  it("sends the priority tier at the top level of a video record and not in its attributes", () => {
+    const payload = buildVideoWith({ videoDurationSeconds: 8, priorityTier: "committed" });
+
+    expect(payload.priorityTier).toBe("committed");
+    expect(payload.attributes?.service_tier).toBeUndefined();
+  });
+
+  it("sends no job id or async flag when the operation never started", () => {
+    const payload = buildVideoWith({ videoDurationSeconds: 8 });
+
+    expect(payload.videoJobId).toBeUndefined();
+    expect(payload.asyncOperation).toBeUndefined();
+    expect(payload.completionStatus).toBe("SUCCESS");
+  });
+});
+
 describe("media payloads pick up environment defaults", () => {
   const ENV_DEFAULTS = {
     REVENIUM_ENVIRONMENT: "staging",
@@ -660,7 +905,6 @@ describe("media payloads pick up environment defaults", () => {
 
   const EXPECTED_ENV_FIELDS: Partial<ReveniumPayload> = {
     environment: "staging",
-    credentialAlias: "env-alias",
     traceType: "env-trace-type",
     traceName: "env-trace-name",
     ticketId: "ENG-123",
@@ -712,6 +956,9 @@ describe("media payloads pick up environment defaults", () => {
 
       expect(pickEnvFields(payload)).toEqual(EXPECTED_ENV_FIELDS);
       expect(pickEnvFields(payload)).toEqual(pickEnvFields(chatPayload));
+      expect(payload.subscriber).toEqual({ credential: { name: "env-alias" } });
+      expect(payload.subscriber).toEqual(chatPayload.subscriber);
+      expect(payload).not.toHaveProperty("credentialAlias");
       expect(payload.region).toBeUndefined();
     },
   );
@@ -740,4 +987,336 @@ describe("media payloads pick up environment defaults", () => {
       expect(build(undefined, "europe-west4").region).toBe("europe-west4");
     },
   );
+});
+
+describe("audio fields at the top level", () => {
+  const buildOpenAiAudio = (
+    subtype: Parameters<typeof buildAudioPayload>[0],
+    response: unknown,
+    request: Record<string, unknown>,
+  ) =>
+    buildAudioPayload(
+      subtype,
+      response,
+      request,
+      Date.now() - 1000,
+      1000,
+      "OpenAI",
+      "OPENAI",
+      "revenium-openai-node",
+    );
+
+  it("reports the voice and the audio format of a speech call", () => {
+    const payload = buildOpenAiAudio(
+      "tts",
+      {},
+      { model: "gpt-4o-mini-tts", input: "hello", voice: "alloy", response_format: "opus" },
+    );
+
+    expect(payload.voice).toBe("alloy");
+    expect(payload.responseFormat).toBe("opus");
+    expect(payload.audioFormat).toBe("opus");
+    expect(payload.isRealtime).toBe(false);
+  });
+
+  it("reports the languages of a translation without an audio format", () => {
+    const payload = buildOpenAiAudio(
+      "translation",
+      { text: "hello", language: "pt", usage: { type: "duration", seconds: 3 } },
+      { model: "whisper-1" },
+    );
+
+    expect(payload.targetLanguage).toBe("en");
+    expect(payload.language).toBe("pt");
+    expect(payload.responseFormat).toBe("json");
+    expect(payload.audioFormat).toBeUndefined();
+    expect(payload.isRealtime).toBe(false);
+  });
+
+  it("leaves out a language longer than the backend accepts and still meters the call", () => {
+    const payload = buildOpenAiAudio(
+      "transcription",
+      { text: "bonjou", language: "haitian creole", usage: { type: "duration", seconds: 4 } },
+      { model: "whisper-1", response_format: "verbose_json" },
+    );
+
+    expect(payload.language).toBeUndefined();
+    expect(payload.attributes?.language).toBe("haitian creole");
+    expect(payload.responseFormat).toBe("verbose_json");
+    expect(payload.billingUnit).toBe("PER_SECOND");
+    expect(payload.durationSeconds).toBe(4);
+  });
+
+  it("marks a call the caller declares realtime as realtime", () => {
+    const payload = buildAudio("transcription", { operationSubtype: "realtime" });
+
+    expect(payload.operationSubtype).toBe("realtime");
+    expect(payload.isRealtime).toBe(true);
+  });
+});
+
+describe("credential alias as the subscriber credential name", () => {
+  const ENV_ALIAS = "env-alias";
+
+  beforeEach(() => {
+    process.env.REVENIUM_CREDENTIAL_ALIAS = ENV_ALIAS;
+  });
+
+  it.each<{ scenario: string; usageMetadata: UsageMetadata; expected: Subscriber }>([
+    {
+      scenario: "leaves a subscriber with an id untouched",
+      usageMetadata: { subscriber: { id: "user-1" } },
+      expected: { id: "user-1" },
+    },
+    {
+      scenario: "leaves a subscriber with an email untouched",
+      usageMetadata: { subscriber: { email: "a@b.co" } },
+      expected: { email: "a@b.co" },
+    },
+    {
+      scenario: "leaves a subscriber with an id and an empty credential name untouched",
+      usageMetadata: { subscriber: { id: "user-1", credential: { name: "" } } },
+      expected: { id: "user-1", credential: { name: "" } },
+    },
+    {
+      scenario: "leaves a subscriber with an id that is not a string untouched",
+      usageMetadata: { subscriber: { id: 42 } as unknown as Subscriber },
+      expected: { id: 42 } as unknown as Subscriber,
+    },
+    {
+      scenario: "keeps the caller's credential name",
+      usageMetadata: { subscriber: { credential: { name: "own" } } },
+      expected: { credential: { name: "own" } },
+    },
+    {
+      scenario: "keeps the caller's credential name over both the per-call and environment aliases",
+      usageMetadata: {
+        credentialAlias: "call-alias",
+        subscriber: { credential: { name: "team-a" } },
+      },
+      expected: { credential: { name: "team-a" } },
+    },
+    {
+      scenario: "names the credential after the per-call alias over the environment alias",
+      usageMetadata: { credentialAlias: "call-alias", subscriber: {} },
+      expected: { credential: { name: "call-alias" } },
+    },
+    {
+      scenario: "keeps a credential value without a name",
+      usageMetadata: { subscriber: { credential: { value: "sk-1" } as Credential } },
+      expected: { credential: { value: "sk-1" } as Credential },
+    },
+    {
+      scenario: "trims the per-call alias",
+      usageMetadata: { credentialAlias: "  spaced  " },
+      expected: { credential: { name: "spaced" } },
+    },
+    {
+      scenario: "names an empty caller credential",
+      usageMetadata: { subscriber: { credential: { name: "", value: "" } } },
+      expected: { credential: { name: ENV_ALIAS, value: "" } },
+    },
+    {
+      scenario: "applies the alias to a subscriber whose id is only spaces",
+      usageMetadata: { subscriber: { id: "   " } },
+      expected: { id: "   ", credential: { name: ENV_ALIAS } },
+    },
+    {
+      scenario: "applies the alias to an empty subscriber",
+      usageMetadata: { subscriber: {} },
+      expected: { credential: { name: ENV_ALIAS } },
+    },
+  ])("$scenario", async ({ usageMetadata, expected }) => {
+    const payload = await buildPayload(createParams({ usageMetadata }));
+    const withoutConflict = await buildPayload(createParams());
+
+    expect(payload.subscriber).toEqual(expected);
+    expect(payload).not.toHaveProperty("credentialAlias");
+    expect(withoutConflict.subscriber).toEqual({ credential: { name: ENV_ALIAS } });
+  });
+
+  it.each(["", "   "])(
+    "drops the environment alias when the call sets the blank alias %j",
+    async (credentialAlias) => {
+      const payload = await buildPayload(createParams({ usageMetadata: { credentialAlias } }));
+      const withoutOverride = await buildPayload(createParams());
+
+      expect(payload).not.toHaveProperty("subscriber");
+      expect(withoutOverride.subscriber).toEqual({ credential: { name: ENV_ALIAS } });
+    },
+  );
+
+  it("drops an alias that is not a string with a warning naming credentialAlias", async () => {
+    const warn = jest.spyOn(console, "warn").mockImplementation(() => undefined);
+
+    const payload = await buildPayload(
+      createParams({ usageMetadata: { credentialAlias: 123 as unknown as string } }),
+    );
+
+    expect(payload).not.toHaveProperty("subscriber");
+    expect(warn).toHaveBeenCalledWith(expect.stringContaining("credentialAlias"), {
+      field: "credentialAlias",
+    });
+  });
+
+  it("does not warn about a long alias for a subscriber the alias would never name", async () => {
+    const warn = jest.spyOn(console, "warn").mockImplementation(() => undefined);
+    process.env.REVENIUM_CREDENTIAL_ALIAS = "a".repeat(256);
+
+    const identified = await buildPayload(
+      createParams({ usageMetadata: { subscriber: { id: "user-1" } } }),
+    );
+    expect(identified.subscriber).toEqual({ id: "user-1" });
+    expect(warn).not.toHaveBeenCalled();
+
+    await buildPayload(createParams());
+    expect(warn).toHaveBeenCalledWith(expect.stringContaining("credentialAlias"), {
+      field: "credentialAlias",
+    });
+  });
+
+  it("does not change the caller's subscriber object", async () => {
+    const subscriber = { credential: { name: "" } };
+
+    const payload = await buildPayload(createParams({ usageMetadata: { subscriber } }));
+
+    expect(payload.subscriber).toEqual({ credential: { name: ENV_ALIAS } });
+    expect(subscriber).toEqual({ credential: { name: "" } });
+  });
+
+  it("sends a 255-character alias and drops a longer one with a warning", async () => {
+    const warn = jest.spyOn(console, "warn").mockImplementation(() => undefined);
+    const whole = "a".repeat(255);
+
+    const accepted = await buildPayload(
+      createParams({ usageMetadata: { credentialAlias: whole } }),
+    );
+    expect(accepted.subscriber).toEqual({ credential: { name: whole } });
+    expect(warn).not.toHaveBeenCalled();
+
+    const dropped = await buildPayload(
+      createParams({ usageMetadata: { credentialAlias: "a".repeat(256), traceId: "trace-1" } }),
+    );
+
+    expect(dropped).not.toHaveProperty("subscriber");
+    expect(dropped.traceId).toBe("trace-1");
+    expect(warn).toHaveBeenCalledWith(expect.stringContaining("credentialAlias"), {
+      field: "credentialAlias",
+    });
+  });
+});
+
+describe("chat record region precedence", () => {
+  it.each<{ env: Record<string, string>; expected: string }>([
+    { env: { REVENIUM_REGION: "eu-west-1", AWS_REGION: "us-east-1" }, expected: "eu-west-1" },
+    { env: { REVENIUM_REGION: "eu-west-1", AZURE_REGION: "eastus" }, expected: "eu-west-1" },
+    { env: { REVENIUM_REGION: "eu-west-1", GCP_REGION: "us-central1" }, expected: "eu-west-1" },
+    { env: { AWS_DEFAULT_REGION: "us-west-2" }, expected: "us-west-2" },
+    { env: { GOOGLE_CLOUD_REGION: "europe-west1" }, expected: "europe-west1" },
+    { env: { AWS_DEFAULT_REGION: "us-west-2", AZURE_REGION: "eastus" }, expected: "us-west-2" },
+    { env: { REVENIUM_REGION: " ", AWS_DEFAULT_REGION: "us-west-2" }, expected: "us-west-2" },
+  ])(
+    "sends $expected for $env without calling the instance metadata service",
+    async ({ env, expected }) => {
+      Object.assign(process.env, env);
+      const fetchSpy = jest.spyOn(global, "fetch").mockRejectedValue(new Error("unreachable"));
+
+      const payload = await buildPayload(createParams());
+
+      expect(payload.region).toBe(expected);
+      expect(fetchSpy).not.toHaveBeenCalled();
+    },
+  );
+
+  it("falls back from REVENIUM_REGION through each cloud region variable in order as each one is removed", async () => {
+    const regionsInPrecedence = [
+      ["REVENIUM_REGION", "eu-west-1"],
+      ["AWS_REGION", "us-east-1"],
+      ["AWS_DEFAULT_REGION", "us-west-2"],
+      ["AZURE_REGION", "eastus"],
+      ["GCP_REGION", "us-central1"],
+      ["GOOGLE_CLOUD_REGION", "europe-west1"],
+    ] as const;
+    Object.assign(process.env, Object.fromEntries(regionsInPrecedence));
+    const fetchSpy = jest.spyOn(global, "fetch").mockRejectedValue(new Error("unreachable"));
+    const sentRegions: Array<string | undefined> = [];
+
+    for (const [key] of regionsInPrecedence) {
+      resetRegionCache();
+      sentRegions.push((await buildPayload(createParams())).region);
+      delete process.env[key];
+    }
+
+    expect(sentRegions).toEqual(regionsInPrecedence.map(([, region]) => region));
+    expect(fetchSpy).not.toHaveBeenCalled();
+  });
+
+  it("sends usageMetadata.region over the REVENIUM_REGION the same environment otherwise sends", async () => {
+    Object.assign(process.env, { REVENIUM_REGION: "eu-west-1", AWS_REGION: "us-east-1" });
+
+    const withoutOverride = await buildPayload(createParams());
+    const withOverride = await buildPayload(
+      createParams({ usageMetadata: { region: "asia-east1" } }),
+    );
+
+    expect([withoutOverride.region, withOverride.region]).toEqual(["eu-west-1", "asia-east1"]);
+  });
+});
+
+describe("caller billing skip on every record type", () => {
+  const SKIPPED: UsageMetadata = { billingSkipped: true, skipReason: "RATE_LIMITED" };
+
+  it.each([
+    { record: "chat", build: () => buildPayload(createParams({ usageMetadata: SKIPPED })) },
+    { record: "image", build: async () => buildImage("generation", SKIPPED) },
+    { record: "audio", build: async () => buildAudio("transcription", SKIPPED) },
+    { record: "video", build: async () => buildVideo("generation", SKIPPED) },
+  ])("sends billingSkipped and skipReason on the $record record", async ({ build }) => {
+    expect(await build()).toMatchObject({ billingSkipped: true, skipReason: "RATE_LIMITED" });
+  });
+});
+
+describe("caller service tiers on every record type", () => {
+  const TIERS: UsageMetadata = { requestedServiceTier: "flex", actualServiceTier: "flex" };
+
+  it.each([
+    { record: "chat", build: () => buildPayload(createParams({ usageMetadata: TIERS })) },
+    { record: "image", build: async () => buildImage("generation", TIERS) },
+    { record: "audio", build: async () => buildAudio("transcription", TIERS) },
+    { record: "video", build: async () => buildVideo("generation", TIERS) },
+  ])("sends the declared tiers on the $record record", async ({ build }) => {
+    expect(await build()).toMatchObject({
+      requestedServiceTier: "flex",
+      actualServiceTier: "flex",
+    });
+  });
+});
+
+describe("multi-agent fields on every record type", () => {
+  const SQUAD: UsageMetadata = { squadId: "research-squad", agentVersion: "2.1.238" };
+
+  it.each([
+    { record: "chat", build: () => buildPayload(createParams({ usageMetadata: SQUAD })) },
+    { record: "image", build: async () => buildImage("generation", SQUAD) },
+    { record: "audio", build: async () => buildAudio("transcription", SQUAD) },
+    { record: "video", build: async () => buildVideo("generation", SQUAD) },
+  ])("sends squadId and agentVersion on the $record record", async ({ build }) => {
+    expect(await build()).toMatchObject({ squadId: "research-squad", agentVersion: "2.1.238" });
+  });
+});
+
+describe("getErrorStatus", () => {
+  it("reads the HTTP status a provider error carries", () => {
+    expect(getErrorStatus({ status: 429 })).toBe(429);
+  });
+
+  it.each([
+    { label: "a string status", error: { status: "429" } },
+    { label: "no status", error: {} },
+    { label: "a plain Error", error: new Error("boom") },
+    { label: "a status outside the HTTP range", error: { status: 42 } },
+    { label: "a non-object", error: "boom" },
+  ])("returns nothing for $label", ({ error }) => {
+    expect(getErrorStatus(error)).toBeUndefined();
+  });
 });

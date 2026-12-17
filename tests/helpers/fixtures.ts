@@ -1,4 +1,5 @@
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "fs";
+import { runInThisContext } from "node:vm";
 import type { GenerateContentResponseUsageMetadata, Part } from "@google/genai";
 import { tmpdir } from "os";
 import { dirname, join } from "path";
@@ -13,6 +14,7 @@ export type MeteringBody = Record<string, unknown>;
 const REVENIUM_ENVIRONMENT_KEYS = [
   ENV_VARS.REVENIUM_API_KEY,
   ENV_VARS.REVENIUM_API_KEY_ALT,
+  ENV_VARS.WRITE_API_KEY,
   ENV_VARS.REVENIUM_BASE_URL,
   ENV_VARS.REVENIUM_BASE_URL_ALT,
   ENV_VARS.TEAM_ID,
@@ -173,6 +175,23 @@ export async function settle(): Promise<void> {
   for (let tick = 0; tick < 20; tick++) {
     await new Promise((resolve) => setImmediate(resolve));
   }
+}
+
+export async function captureUnhandledRejections(run: () => Promise<void>): Promise<unknown[]> {
+  const hostProcess: NodeJS.Process = runInThisContext("process");
+  const rejections: unknown[] = [];
+  const onUnhandledRejection = (reason: unknown, promise: Promise<unknown>): void => {
+    rejections.push(reason);
+    promise.catch(() => undefined);
+  };
+  hostProcess.on("unhandledRejection", onUnhandledRejection);
+  try {
+    await run();
+    await settle();
+  } finally {
+    hostProcess.off("unhandledRejection", onUnhandledRejection);
+  }
+  return rejections;
 }
 
 export async function drain(iterable: AsyncIterable<unknown>): Promise<void> {

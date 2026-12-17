@@ -1,4 +1,4 @@
-import type OpenAI from "openai";
+import OpenAI from "openai";
 import type { Config, UsageMetadata } from "../_core/types/index.js";
 import { runWithCallConfig } from "../_core/config/call-config.js";
 import type { ImageOperationSubtype } from "../_core/metering/operation-subtype.js";
@@ -7,6 +7,7 @@ import type { EnforcementCriteria } from "../_core/enforcement/evaluator.js";
 import type { ProviderInfo } from "./provider-detection.js";
 import { ERROR_STOP_REASON } from "../_core/stop-reason-mapper.js";
 import { instrumentProviderStream } from "../_core/streaming/provider-stream.js";
+import { withProviderError } from "../_core/metadata/metadata-builder.js";
 
 type ImageStreamEvent = OpenAI.ImageGenStreamEvent | OpenAI.ImageEditStreamEvent;
 
@@ -82,7 +83,7 @@ async function* meterImageStream(
   let firstImageTime: number | undefined;
   let metered = false;
 
-  const meter = (extra: ImagePayloadExtra = {}) =>
+  const meter = (extra: ImagePayloadExtra = {}, error?: unknown) =>
     runWithCallConfig(config, () =>
       track(
         operationSubtype,
@@ -92,7 +93,7 @@ async function* meterImageStream(
         Date.now() - startTime,
         config,
         providerInfo,
-        metadata,
+        withProviderError(metadata, error, OpenAI.APIUserAbortError),
         {
           ...extra,
           completedImageCount,
@@ -126,7 +127,7 @@ async function* meterImageStream(
     meter();
   } catch (error) {
     metered = true;
-    meter({ stopReason: ERROR_STOP_REASON });
+    meter({ stopReason: ERROR_STOP_REASON }, error);
     throw error;
   } finally {
     if (!metered) meter({ stopReason: "CANCELLED" });

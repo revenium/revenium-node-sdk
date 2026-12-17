@@ -10,6 +10,7 @@ import { getLogger } from "../_core/config/manager.js";
 import { resolveConfig, runWithCallConfig } from "../_core/config/call-config.js";
 import { getErrorMessage } from "../_core/resilience/error-handler.js";
 import { enforceCostControls } from "../_core/enforcement/evaluator.js";
+import { readTemperature } from "../_core/metering/provider-call-fields.js";
 import { ReveniumConfig } from "../_core/types/index.js";
 import { ensureGoogleConfig } from "./config.js";
 import {
@@ -20,16 +21,20 @@ import {
   mergeStreamedGoogleResponse,
   shouldCaptureGooglePrompts,
   trackGoogleUsageAsync,
+  withGoogleResponseFields,
 } from "./utils.js";
 
 export interface MeteredModels {
   apiClient: { isVertexAI(): boolean };
   countTokens(params: CountTokensParameters): Promise<CountTokensResponse>;
+  generateContentWithContinuation?: unknown;
 }
 
 export type ForwardRequest<P, R> = (params: Omit<P, "usageMetadata">) => Promise<R>;
 
 type MeteredParameters = GenerateContentParameters | EmbedContentParameters;
+type ContinuationConfig = { automaticContinuation?: boolean | null };
+type ContinuableCandidate = { finishReason?: unknown; continuationToken?: string };
 type TrackedRequest = Parameters<typeof trackGoogleUsageAsync>[0];
 
 type RequestContext = Pick<
@@ -39,6 +44,7 @@ type RequestContext = Pick<
   | "startTime"
   | "modelSource"
   | "usageMetadata"
+  | "temperature"
   | "prompts"
   | "systemPrompt"
   | "enforcementScope"
@@ -52,6 +58,12 @@ type RequestOutcome = Pick<
 function systemInstructionOf(params: MeteredParameters) {
   return params.config && "systemInstruction" in params.config
     ? params.config.systemInstruction
+    : undefined;
+}
+
+function temperatureOf(params: MeteredParameters) {
+  return params.config && "temperature" in params.config
+    ? readTemperature(params.config.temperature)
     : undefined;
 }
 
@@ -83,6 +95,7 @@ async function openRequest<P extends MeteredParameters>(
       startTime: new Date(),
       modelSource: models.apiClient.isVertexAI() ? "GOOGLE_VERTEX_AI" : "GOOGLE",
       usageMetadata,
+      temperature: temperatureOf(params),
       ...capturedPrompts(params),
       enforcementScope,
       config,
@@ -150,11 +163,36 @@ async function meterRequest<P extends MeteredParameters, R>(
   original: ForwardRequest<P, R>,
   params: P,
   outcome: Omit<RequestOutcome, "response">,
+  meteredView: (response: R) => R = (response) => response,
 ): Promise<R> {
   const { context, cleanParams } = await openRequest(models, params);
   const response = await forward(context, outcome, original, cleanParams);
-  meter(context, { ...outcome, response });
+  meter(context, { ...outcome, response: meteredView(response) });
   return response;
+}
+
+function sdkContinuesHop(
+  models: MeteredModels,
+  params: GenerateContentParameters,
+  candidate: ContinuableCandidate | undefined,
+): boolean {
+  const { automaticContinuation } = (params.config ?? {}) as ContinuationConfig;
+  return (
+    typeof models.generateContentWithContinuation === "function" &&
+    Boolean(automaticContinuation ?? true) &&
+    Boolean(candidate?.continuationToken) &&
+    candidate?.finishReason === "CONTINUATION"
+  );
+}
+
+function clearContinuedFinishReason(models: MeteredModels, params: GenerateContentParameters) {
+  return (response: GenerateContentResponse): GenerateContentResponse => {
+    const [candidate, ...otherCandidates] = response.candidates ?? [];
+    if (!sdkContinuesHop(models, params, candidate)) return response;
+    return withGoogleResponseFields(response, {
+      candidates: [{ ...candidate, finishReason: undefined }, ...otherCandidates],
+    });
+  };
 }
 
 export function meterGenerateContent(
@@ -162,7 +200,13 @@ export function meterGenerateContent(
   original: ForwardRequest<GenerateContentParameters, GenerateContentResponse>,
   params: GenerateContentParameters,
 ): Promise<GenerateContentResponse> {
-  return meterRequest(models, original, params, { operationType: "CHAT", isStreaming: false });
+  return meterRequest(
+    models,
+    original,
+    params,
+    { operationType: "CHAT", isStreaming: false },
+    clearContinuedFinishReason(models, params),
+  );
 }
 
 export async function meterGenerateContentStream(

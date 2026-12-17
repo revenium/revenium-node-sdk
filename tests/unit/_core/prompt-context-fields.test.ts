@@ -4,6 +4,7 @@ import type { UsageMetadata } from "../../../src/_core/types/index";
 
 let buildPayload: typeof import("../../../src/_core/metering/payload-builder").buildPayload;
 let buildAudioPayload: typeof import("../../../src/_core/metering/payload-builder").buildAudioPayload;
+let buildImagePayload: typeof import("../../../src/_core/metering/payload-builder").buildImagePayload;
 let sendToRevenium: typeof import("../../../src/_core/metering/api-client").sendToRevenium;
 let setConfig: typeof import("../../../src/_core/config/manager").setConfig;
 let resetConfig: typeof import("../../../src/_core/config/manager").resetConfig;
@@ -26,6 +27,15 @@ const VALID_PROMPT_CONTEXT: UsageMetadata = {
   querySource: "repl_main_thread:sdk",
   speed: "fast",
   subagentType: "general-purpose.v2",
+};
+
+const VALID_CODING_ASSISTANT_ORIGIN: UsageMetadata = {
+  ccrSessionId: "cse_01HZX3W9QK2M7N4P5R6S8T0V1Y",
+  clientSurface: "claude-code-desktop",
+  codingAssistantAccountUuid: "123e4567-e89b-12d3-a456-426614174000",
+  entrypoint: "sdk-ts",
+  subscriptionTier: "pro",
+  subscriberEmailSource: "cli-flag",
 };
 
 function createParams(usageMetadata?: UsageMetadata): PayloadParams {
@@ -69,6 +79,7 @@ beforeEach(async () => {
 
   buildPayload = payloadBuilder.buildPayload;
   buildAudioPayload = payloadBuilder.buildAudioPayload;
+  buildImagePayload = payloadBuilder.buildImagePayload;
   sendToRevenium = client.sendToRevenium;
   setConfig = manager.setConfig;
   resetConfig = manager.resetConfig;
@@ -272,5 +283,95 @@ describe("prompt context outside completions", () => {
     expect(payload).not.toHaveProperty("speed");
     expect(payload).not.toHaveProperty("effort");
     expect(payload.attributes).toHaveProperty("speed", 1.25);
+  });
+});
+
+describe("coding-assistant call origin on the completions body", () => {
+  it("sends all six coding-assistant fields as camelCase", async () => {
+    const body = await meterCompletion(VALID_CODING_ASSISTANT_ORIGIN);
+
+    expect(body).toMatchObject(VALID_CODING_ASSISTANT_ORIGIN);
+  });
+
+  it("accepts the snake_case aliases and still writes camelCase to the wire", async () => {
+    const body = await meterCompletion({
+      ccr_session_id: "cse_01",
+      client_surface: "vscode.agent-host",
+      coding_assistant_account_uuid: "account-01",
+      subscription_tier: "max",
+      subscriber_email_source: "git",
+    });
+
+    expect(body).toMatchObject({
+      ccrSessionId: "cse_01",
+      clientSurface: "vscode.agent-host",
+      codingAssistantAccountUuid: "account-01",
+      subscriptionTier: "max",
+      subscriberEmailSource: "git",
+    });
+    expect(body).not.toHaveProperty("ccr_session_id");
+    expect(body).not.toHaveProperty("client_surface");
+    expect(body).not.toHaveProperty("coding_assistant_account_uuid");
+    expect(body).not.toHaveProperty("subscription_tier");
+    expect(body).not.toHaveProperty("subscriber_email_source");
+  });
+
+  it.each([
+    ["ccrSessionId", 128],
+    ["clientSurface", 64],
+    ["entrypoint", 64],
+    ["codingAssistantAccountUuid", 100],
+    ["subscriptionTier", 100],
+    ["subscriberEmailSource", 20],
+  ])("accepts %s at %i characters and drops it one character over", async (field, maxLength) => {
+    const warn = silenceWarnings();
+
+    const atLimit = await meterCompletion({ [field]: "x".repeat(maxLength) });
+    const overLimit = await meterCompletion({ [field]: "x".repeat(maxLength + 1) });
+
+    expect(atLimit).toHaveProperty(field, "x".repeat(maxLength));
+    expect(overLimit).not.toHaveProperty(field);
+    expect(warn).toHaveBeenCalledWith(expect.any(String), { field });
+  });
+
+  it("drops a ccrSessionId with a dot but keeps a dotted clientSurface and entrypoint", async () => {
+    silenceWarnings();
+
+    const body = await meterCompletion({
+      ccrSessionId: "cse.01",
+      clientSurface: "vscode.agent-host",
+      entrypoint: "claude.vscode",
+    });
+
+    expect(body).not.toHaveProperty("ccrSessionId");
+    expect(body).toHaveProperty("clientSurface", "vscode.agent-host");
+    expect(body).toHaveProperty("entrypoint", "claude.vscode");
+  });
+
+  it("drops an empty subscriptionTier with a warning", async () => {
+    const warn = silenceWarnings();
+
+    const body = await meterCompletion({ subscriptionTier: "" });
+
+    expect(body).not.toHaveProperty("subscriptionTier");
+    expect(warn).toHaveBeenCalledWith(expect.any(String), { field: "subscriptionTier" });
+  });
+
+  it("never puts the coding-assistant fields on an image record", () => {
+    const payload = buildImagePayload(
+      "generation",
+      { data: [{ url: "https://example.com/1.png" }] },
+      { n: 1, model: "dall-e-3", size: "1024x1024" },
+      Date.now() - 1000,
+      1000,
+      "OpenAI",
+      "OPENAI",
+      "revenium-openai-node",
+      VALID_CODING_ASSISTANT_ORIGIN,
+    );
+
+    for (const field of Object.keys(VALID_CODING_ASSISTANT_ORIGIN)) {
+      expect(payload).not.toHaveProperty(field);
+    }
   });
 });

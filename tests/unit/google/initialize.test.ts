@@ -30,6 +30,7 @@ const REVENIUM_ENV_KEYS = [
   "REVENIUM_TEAM_ID",
   "REVENIUM_PRINT_SUMMARY",
   "REVENIUM_ENFORCEMENT_BASE_URL",
+  "REVENIUM_CREDENTIAL_ALIAS",
 ];
 
 const GOOGLE_ENV_KEYS = [
@@ -472,6 +473,36 @@ describe("Google middleware setup", () => {
     const { headers, payload } = readMeteringRequest(meteringFetch, VIDEO_URL);
     expect(headers["x-api-key"]).toBe("hak_test_key");
     expect(payload.model).toBe("veo-2.0-generate-001");
+  }, 20000);
+
+  it("sends the credential alias as the subscriber credential name on Vertex AI chat, Imagen and Veo records", async () => {
+    Object.assign(process.env, VERTEX_ENV, { REVENIUM_CREDENTIAL_ALIAS: "env-alias" });
+
+    const meteringFetch = createFetchMock();
+    global.fetch = meteringFetch;
+
+    const { VertexAIController } = await import("../../../src/google/vertex/index");
+    const controller = new VertexAIController();
+    await controller.createChat(["hi"], "gemini-2.0-flash-001", { credentialAlias: "call-alias" });
+    await controller.generateImage({ model: "imagen-3.0-generate-002", prompt: "a cat" });
+    await controller.generateVideo(
+      { model: "veo-2.0-generate-001", prompt: "a cat" },
+      { credentialAlias: "call-alias", subscriberCredentialName: "team-a" },
+    );
+
+    await waitForMeteringCalls(meteringFetch, 1);
+    await waitForMeteringCalls(meteringFetch, 1, IMAGES_URL);
+    await waitForMeteringCalls(meteringFetch, 1, VIDEO_URL);
+
+    const records = [COMPLETIONS_URL, IMAGES_URL, VIDEO_URL].map(
+      (url) => readMeteringRequest(meteringFetch, url).payload,
+    );
+    expect(records.map((record) => record.subscriber)).toEqual([
+      { credential: { name: "call-alias" } },
+      { credential: { name: "env-alias" } },
+      { credential: { name: "team-a" } },
+    ]);
+    for (const record of records) expect(record).not.toHaveProperty("credentialAlias");
   }, 20000);
 
   it("meters a Vertex AI chat with Google's built-in credentials and no key file", async () => {

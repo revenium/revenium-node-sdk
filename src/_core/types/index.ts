@@ -1,6 +1,6 @@
 export interface Credential {
   name: string;
-  value: string;
+  value?: string;
 }
 
 export interface Subscriber {
@@ -8,6 +8,21 @@ export interface Subscriber {
   email?: string;
   credential?: Credential;
 }
+
+export const SKIP_REASONS = [
+  "FREE_TIER",
+  "RATE_LIMITED",
+  "QUOTA_EXCEEDED",
+  "CONTENT_POLICY_VIOLATION",
+  "CAPACITY_UNAVAILABLE",
+  "SERVICE_UNAVAILABLE",
+] as const;
+
+export type SkipReason = (typeof SKIP_REASONS)[number];
+
+export const PRIORITY_TIERS = ["best_effort", "on_demand", "committed"] as const;
+
+export type PriorityTier = (typeof PRIORITY_TIERS)[number];
 
 export interface UsageMetadata {
   subscriber?: Subscriber;
@@ -22,6 +37,10 @@ export interface UsageMetadata {
   traceId?: string;
   responseQualityScore?: number;
   agent?: string;
+  squadId?: string;
+  squadName?: string;
+  squadRole?: string;
+  agentVersion?: string;
   capturePrompts?: boolean;
   agenticJobId?: string;
   agenticJobName?: string;
@@ -37,10 +56,17 @@ export interface UsageMetadata {
   ticketId?: string;
   operationSubtype?: string;
   errorReason?: string;
+  errorCode?: number;
+  billingSkipped?: boolean;
+  skipReason?: SkipReason;
   credentialAlias?: string;
   mediationLatency?: number;
   systemFingerprint?: string;
   temperature?: number;
+  inferenceGeo?: string;
+  modelHost?: string;
+  requestedServiceTier?: string;
+  actualServiceTier?: string;
   idempotencyKey?: string;
   skillName?: string;
   skillSource?: string;
@@ -65,6 +91,17 @@ export interface UsageMetadata {
   prompt_length?: number;
   query_source?: string;
   subagent_type?: string;
+  ccrSessionId?: string;
+  clientSurface?: string;
+  codingAssistantAccountUuid?: string;
+  entrypoint?: string;
+  subscriptionTier?: string;
+  subscriberEmailSource?: string;
+  ccr_session_id?: string;
+  client_surface?: string;
+  coding_assistant_account_uuid?: string;
+  subscription_tier?: string;
+  subscriber_email_source?: string;
 }
 
 export type OperationType =
@@ -83,11 +120,13 @@ export type SummaryFormat = "human" | "json";
 
 export interface ReveniumConfig {
   reveniumApiKey: string;
+  reveniumWriteApiKey?: string;
   reveniumBaseUrl?: string;
   debug?: boolean;
   printSummary?: boolean | SummaryFormat;
   reveniumTeamId?: string;
   reveniumEnforcementBaseUrl?: string;
+  agentVersion?: string;
   capturePrompts?: boolean;
   maxPromptSize?: number;
   failSilent?: boolean;
@@ -131,6 +170,7 @@ export interface ReveniumPayload {
   cacheReadTokenCount: number | undefined;
   cacheCreation5mTokenCount?: number | undefined;
   cacheCreation1hTokenCount?: number | undefined;
+  cacheCreation12hTokenCount?: number | undefined;
   stopReason: string;
   isStreamed: boolean;
   timeToFirstToken?: number | undefined;
@@ -141,6 +181,10 @@ export interface ReveniumPayload {
   traceId?: string;
   taskType?: string;
   agent?: string;
+  squadId?: string;
+  squadName?: string;
+  squadRole?: string;
+  agentVersion?: string;
   organizationName?: string;
   productName?: string;
   subscriber?: Subscriber;
@@ -149,6 +193,10 @@ export interface ReveniumPayload {
   requestedImageCount?: number;
   actualImageCount?: number;
   durationSeconds?: number;
+  requestedDurationSeconds?: number;
+  videoJobId?: string;
+  asyncOperation?: boolean;
+  completionStatus?: "SUCCESS" | "PARTIAL_TIMEOUT" | "FAILED";
   resolution?: string;
   quality?: string;
   style?: string;
@@ -156,14 +204,25 @@ export interface ReveniumPayload {
   billingUnit?: string;
   inputAudioTokenCount?: number;
   outputAudioTokenCount?: number;
+  voice?: string;
+  language?: string;
+  responseFormat?: string;
+  audioFormat?: string;
+  sourceLanguage?: string;
+  targetLanguage?: string;
+  sampleRate?: number;
+  isRealtime?: boolean;
   attributes?: Record<string, unknown>;
   environment?: string;
   operationSubtype?: string;
+  errorReason?: string;
+  errorCode?: number;
+  billingSkipped?: boolean;
+  skipReason?: SkipReason;
   retryNumber?: number;
   parentTransactionId?: string;
   transactionName?: string;
   region?: string;
-  credentialAlias?: string;
   traceType?: string;
   traceName?: string;
   ticketId?: string;
@@ -179,13 +238,37 @@ export interface ReveniumPayload {
   querySource?: string;
   speed?: string;
   subagentType?: string;
+  ccrSessionId?: string;
+  clientSurface?: string;
+  codingAssistantAccountUuid?: string;
+  entrypoint?: string;
+  subscriptionTier?: string;
+  subscriberEmailSource?: string;
   agenticJobId?: string;
   agenticJobName?: string;
   agenticJobType?: string;
   agenticJobVersion?: string;
   idempotencyKey?: string;
+  temperature?: number;
+  systemFingerprint?: string;
+  mediationLatency?: number;
+  inferenceGeo?: string;
+  modelHost?: string;
+  requestedServiceTier?: string;
+  actualServiceTier?: string;
+  priorityTier?: PriorityTier;
   systemPrompt?: string;
   inputMessages?: string;
   outputResponse?: string;
   promptsTruncated?: boolean;
 }
+
+export type ProviderCallFields = Pick<
+  ReveniumPayload,
+  | "temperature"
+  | "systemFingerprint"
+  | "inferenceGeo"
+  | "modelHost"
+  | "requestedServiceTier"
+  | "actualServiceTier"
+>;

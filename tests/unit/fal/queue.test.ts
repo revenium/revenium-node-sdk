@@ -6,7 +6,7 @@ import {
 } from "../../../src/_core/enforcement/engine";
 import { runWithJobContext } from "../../../src/_core/jobs/job-context";
 import { MeteredRequestLedger } from "../../../src/_core/metering/metered-request-ledger";
-import { resetEnforcementCircuitBreaker } from "../../../src/_core/resilience/circuit-breaker";
+import { resetEnforcementCircuitBreakers } from "../../../src/_core/resilience/circuit-breaker";
 import { CostLimitExceeded } from "../../../src/_core/resilience/error-handler";
 import type { QueueClient } from "@fal-ai/client";
 import { ReveniumFal } from "../../../src/fal/client";
@@ -257,7 +257,11 @@ describe("ReveniumFal.queue metering", () => {
     await createClient().queue.result(ENDPOINT, { requestId: REQUEST_ID, input: tenSecondJob });
     await waitForRecords(meteringTransport, 1);
 
-    expect(recordBody(meteringCalls(meteringTransport)[0]).durationSeconds).toBe(10);
+    const record = recordBody(meteringCalls(meteringTransport)[0]);
+    expect(record.durationSeconds).toBe(10);
+    expect(record.requestedDurationSeconds).toBe(10);
+    expect(record.videoJobId).toBe(REQUEST_ID);
+    expect(record.asyncOperation).toBe(true);
   });
 
   it("a job submitted inside a job context keeps that job when collected inside another", async () => {
@@ -272,6 +276,94 @@ describe("ReveniumFal.queue metering", () => {
     await waitForRecords(meteringTransport, 1);
 
     expect(recordBody(meteringCalls(meteringTransport)[0]).agenticJobId).toBe("job-a");
+  });
+
+  it("records a job submitted with a rejected job id without that id, keeping its job type and warning once", async () => {
+    const warn = jest.spyOn(console, "warn").mockImplementation(() => undefined);
+
+    await submitAndCollect(createClient(), { agenticJobId: "order #42", agenticJobType: "batch" });
+    await waitForRecords(meteringTransport, 1);
+
+    const records = meteringCalls(meteringTransport);
+    expect(records).toHaveLength(1);
+    expect(recordBody(records[0])).not.toHaveProperty("agenticJobId");
+    expect(recordBody(records[0]).agenticJobType).toBe("batch");
+    expect(warn).toHaveBeenCalledTimes(1);
+  });
+
+  it("a job submitted inside a job context with a rejected job id keeps that context's job type when collected outside it and names the job context once", async () => {
+    const warn = jest.spyOn(console, "warn").mockImplementation(() => undefined);
+    const client = createClient();
+    const { request_id: requestId } = await runWithJobContext(
+      { agenticJobId: "order #42", agenticJobType: "batch", agenticJobName: "nightly" },
+      () => client.queue.submit(ENDPOINT, { input: JOB_INPUT }),
+    );
+
+    await client.queue.result(ENDPOINT, { requestId });
+    await waitForRecords(meteringTransport, 1);
+
+    const body = recordBody(meteringCalls(meteringTransport)[0]);
+    expect(body).not.toHaveProperty("agenticJobId");
+    expect(body).toEqual(
+      expect.objectContaining({ agenticJobType: "batch", agenticJobName: "nightly" }),
+    );
+    expect(warn.mock.calls.map(([, meta]) => meta?.source)).toEqual(["job context"]);
+  });
+
+  it("names REVENIUM_AGENTIC_JOB_ID, never usage metadata, for a rejected environment job id on submit and on result", async () => {
+    const warn = jest.spyOn(console, "warn").mockImplementation(() => undefined);
+    process.env[ENV_VARS.AGENTIC_JOB_ID] = "order #42";
+    process.env[ENV_VARS.AGENTIC_JOB_TYPE] = "batch";
+
+    try {
+      await submitAndCollect(createClient());
+      await waitForRecords(meteringTransport, 1);
+    } finally {
+      delete process.env[ENV_VARS.AGENTIC_JOB_ID];
+      delete process.env[ENV_VARS.AGENTIC_JOB_TYPE];
+    }
+
+    const body = recordBody(meteringCalls(meteringTransport)[0]);
+    expect(body).not.toHaveProperty("agenticJobId");
+    expect(body.agenticJobType).toBe("batch");
+    expect(warn.mock.calls.map(([, meta]) => meta?.source)).toEqual([
+      ENV_VARS.AGENTIC_JOB_ID,
+      ENV_VARS.AGENTIC_JOB_ID,
+    ]);
+  });
+
+  it("a job submitted with a rejected job id and collected with another job id sends only the collected job's fields", async () => {
+    jest.spyOn(console, "warn").mockImplementation(() => undefined);
+
+    await submitAndCollect(
+      createClient(),
+      { agenticJobId: "order #42", agenticJobType: "batch" },
+      { agenticJobId: "job-b" },
+    );
+    await waitForRecords(meteringTransport, 1);
+
+    const body = recordBody(meteringCalls(meteringTransport)[0]);
+    expect(body.agenticJobId).toBe("job-b");
+    expect(body).not.toHaveProperty("agenticJobType");
+  });
+
+  it("a job submitted with a rejected job id takes the job fields of the job it is collected in, not its own", async () => {
+    jest.spyOn(console, "warn").mockImplementation(() => undefined);
+    const client = createClient();
+    const { request_id: requestId } = await client.queue.submit(
+      ENDPOINT,
+      { input: JOB_INPUT },
+      { agenticJobId: "order #42", agenticJobType: "batch" },
+    );
+
+    await runWithJobContext({ agenticJobId: "job-b" }, () =>
+      client.queue.result(ENDPOINT, { requestId }),
+    );
+    await waitForRecords(meteringTransport, 1);
+
+    const body = recordBody(meteringCalls(meteringTransport)[0]);
+    expect(body.agenticJobId).toBe("job-b");
+    expect(body).not.toHaveProperty("agenticJobType");
   });
 
   it("changing the submit metadata after submit leaves the record unchanged", async () => {
@@ -290,6 +382,22 @@ describe("ReveniumFal.queue metering", () => {
     expect(recordBody(meteringCalls(meteringTransport)[0]).subscriber).toEqual(
       expect.objectContaining({ id: "sub-a" }),
     );
+  });
+
+  it("captures the prompt kept at submit when a client with prompt capture collects the job", async () => {
+    const client = new ReveniumFal(
+      { reveniumApiKey: "hak_test_key", falApiKey: "fal_test_key", capturePrompts: true },
+      { fetch: createFalTransport() as unknown as typeof fetch },
+    );
+
+    await submitAndCollect(client);
+    await waitForRecords(meteringTransport, 1);
+
+    const body = recordBody(meteringCalls(meteringTransport)[0]);
+    expect(JSON.parse(String(body.inputMessages))).toEqual([
+      { role: "user", content: JOB_INPUT.prompt },
+    ]);
+    expect(body.outputResponse).toBe(VIDEO_RESULT.video.url);
   });
 
   it("a collected job no longer counts toward the pending job limit", async () => {
@@ -336,13 +444,13 @@ describe("ReveniumFal.queue cost controls", () => {
 
   beforeEach(() => {
     jest.useFakeTimers();
-    process.env[ENV_VARS.REVENIUM_API_KEY] = "hak_test";
+    process.env[ENV_VARS.REVENIUM_API_KEY] = "hak_test_key";
     process.env[ENV_VARS.REVENIUM_BASE_URL] = SERVED_HOST;
     process.env[ENV_VARS.TEAM_ID] = TEAM_ID;
     delete process.env[ENV_VARS.ENFORCEMENT_BASE_URL];
 
     resetConfig();
-    resetEnforcementCircuitBreaker();
+    resetEnforcementCircuitBreakers();
     initializeConfig();
 
     global.fetch = jest.fn((input: unknown) =>
@@ -357,7 +465,7 @@ describe("ReveniumFal.queue cost controls", () => {
   afterEach(() => {
     stopEnforcementPolling();
     resetConfig();
-    resetEnforcementCircuitBreaker();
+    resetEnforcementCircuitBreakers();
     jest.useRealTimers();
     global.fetch = originalFetch;
     delete process.env[ENV_VARS.REVENIUM_API_KEY];

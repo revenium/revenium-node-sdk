@@ -7,10 +7,12 @@ export function toReveniumConfig(config: Partial<FalConfig>): Partial<ReveniumCo
 export function toReveniumConfig(config: Partial<FalConfig>): Partial<ReveniumConfig> {
   return {
     reveniumApiKey: config.reveniumApiKey,
+    reveniumWriteApiKey: config.reveniumWriteApiKey,
     reveniumBaseUrl: config.reveniumBaseUrl,
     debug: config.debug,
     printSummary: config.printSummary,
     reveniumTeamId: config.teamId,
+    agentVersion: config.agentVersion,
     capturePrompts: config.capturePrompts,
     maxPromptSize: config.maxPromptSize,
     failSilent: config.failSilent,

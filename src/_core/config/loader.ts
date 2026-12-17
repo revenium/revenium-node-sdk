@@ -53,6 +53,7 @@ export function readReveniumEnvironment(): ReveniumEnvironment {
   const environment: ReveniumEnvironment = {
     reveniumApiKey:
       process.env[ENV_VARS.REVENIUM_API_KEY] || process.env[ENV_VARS.REVENIUM_API_KEY_ALT],
+    reveniumWriteApiKey: process.env[ENV_VARS.WRITE_API_KEY] || undefined,
     reveniumBaseUrl:
       process.env[ENV_VARS.REVENIUM_BASE_URL] ||
       process.env[ENV_VARS.REVENIUM_BASE_URL_ALT] ||
