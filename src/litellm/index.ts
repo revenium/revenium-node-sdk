@@ -1,7 +1,7 @@
 import { clearConfig, getConfig, getLogger, setConfig } from "../_core/config/manager.js";
 import { loadConfigFromEnv as loadCoreConfigFromEnv } from "../_core/config/loader.js";
 import { validateConfig } from "../_core/config/validator.js";
-import { applyDefined } from "../_core/config/client-config.js";
+import { applyDefined, layerOnProcessConfig } from "../_core/config/client-config.js";
 import { ENV_VARS } from "../_core/constants.js";
 import { getErrorMessage } from "../_core/resilience/error-handler.js";
 import type { Logger, ReveniumConfig } from "../_core/types/index.js";
@@ -45,6 +45,7 @@ function loadConfigFromEnv(): LoadedConfig | null {
   const logger = getLogger();
   const litellm: LiteLLMConfig = {
     reveniumMeteringApiKey: coreConfig.reveniumApiKey,
+    reveniumWriteApiKey: coreConfig.reveniumWriteApiKey,
     reveniumMeteringBaseUrl: coreConfig.reveniumBaseUrl,
     litellmProxyUrl,
     litellmApiKey: process.env[ENV_VARS.LITELLM_API_KEY],
@@ -66,11 +67,13 @@ function loadConfigFromEnv(): LoadedConfig | null {
 }
 
 function toSharedConfig(config: LiteLLMConfig): ReveniumConfig {
-  return applyDefined(getConfig() ?? ({} as ReveniumConfig), {
+  return layerOnProcessConfig<ReveniumConfig>({
     reveniumApiKey: config.reveniumMeteringApiKey,
+    reveniumWriteApiKey: config.reveniumWriteApiKey,
     reveniumBaseUrl: config.reveniumMeteringBaseUrl,
     printSummary: config.printSummary,
     reveniumTeamId: config.teamId,
+    agentVersion: config.agentVersion,
     capturePrompts: config.capturePrompts,
     maxPromptSize: config.maxPromptSize,
     failSilent: config.failSilent,

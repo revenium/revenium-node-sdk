@@ -1,4 +1,6 @@
+import { PROVIDER_LABELS } from "../_core/constants.js";
 import type { ProviderPattern } from "./types.js";
+import { MODEL_HOSTS, type ModelHost } from "../_core/metering/provider-call-fields.js";
 
 /**
  * Owned by the cache de-fold decision, not by display classification: editing the registry
@@ -6,28 +8,36 @@ import type { ProviderPattern } from "./types.js";
  */
 const ANTHROPIC_FAMILY_PATTERNS = ["claude", "anthropic"];
 
+const AWS_BEDROCK_PREFIX = "bedrock";
+
 export const PROVIDER_REGISTRY: ProviderPattern[] = [
   {
     source: "OPENAI",
-    displayName: "OpenAI",
+    displayName: PROVIDER_LABELS.OPENAI,
     patterns: ["gpt-", "davinci", "curie", "babbage", "ada", "text-embedding"],
     prefixes: ["openai"],
   },
   {
     source: "ANTHROPIC",
-    displayName: "Anthropic",
+    displayName: PROVIDER_LABELS.ANTHROPIC,
     patterns: ANTHROPIC_FAMILY_PATTERNS,
     prefixes: ["anthropic"],
   },
   {
     source: "GOOGLE",
-    displayName: "Google Vertex AI",
+    displayName: PROVIDER_LABELS.GOOGLE,
     patterns: ["gemini", "palm", "bison", "gecko"],
-    prefixes: ["vertex_ai", "palm"],
+    prefixes: ["gemini", "palm"],
+  },
+  {
+    source: "GOOGLE_VERTEX_AI",
+    displayName: PROVIDER_LABELS.GOOGLE,
+    patterns: [],
+    prefixes: ["vertex_ai", "vertex_ai_beta"],
   },
   {
     source: "AZURE",
-    displayName: "Azure OpenAI",
+    displayName: PROVIDER_LABELS.AZURE,
     patterns: ["azure"],
     prefixes: ["azure"],
   },
@@ -46,7 +56,7 @@ export const PROVIDER_REGISTRY: ProviderPattern[] = [
   {
     source: "TOGETHER",
     displayName: "Together AI",
-    patterns: ["llama", "mistral", "mixtral"],
+    patterns: [],
     prefixes: ["together_ai"],
   },
   {
@@ -58,7 +68,17 @@ export const PROVIDER_REGISTRY: ProviderPattern[] = [
   {
     source: "MISTRAL",
     displayName: "Mistral",
-    patterns: ["mistral"],
+    patterns: [
+      "mistral",
+      "mixtral",
+      "codestral",
+      "pixtral",
+      "ministral",
+      "magistral",
+      "devstral",
+      "voxtral",
+      "mathstral",
+    ],
     prefixes: ["mistral"],
   },
   {
@@ -68,6 +88,13 @@ export const PROVIDER_REGISTRY: ProviderPattern[] = [
     prefixes: ["groq"],
   },
 ];
+
+const MODEL_HOST_BY_PREFIX = new Map<string, ModelHost>([
+  ["bedrock", MODEL_HOSTS.BEDROCK],
+  ["vertex_ai", MODEL_HOSTS.VERTEX],
+  ["azure", MODEL_HOSTS.AZURE_OPENAI],
+  ["azure_ai", MODEL_HOSTS.FOUNDRY],
+]);
 
 /**
  * Matches the Anthropic model family regardless of who hosts it: `vertex_ai/claude-*` and
@@ -84,39 +111,32 @@ function extractProviderPrefix(model: string): string | null {
   return parts.length > 1 ? parts[0].toLowerCase() : null;
 }
 
-export function extractModelSource(model: string): string {
-  const modelLower = model.toLowerCase();
+function resolveProviderPattern(model: string): ProviderPattern | undefined {
   const prefix = extractProviderPrefix(model);
+  const byPrefix = prefix
+    ? PROVIDER_REGISTRY.find((provider) => provider.prefixes.includes(prefix))
+    : undefined;
+  if (byPrefix) return byPrefix;
 
-  if (prefix) {
-    for (const provider of PROVIDER_REGISTRY) {
-      if (provider.prefixes.includes(prefix)) return provider.source;
-    }
-  }
+  const modelLower = model.toLowerCase();
+  return PROVIDER_REGISTRY.find((provider) =>
+    provider.patterns.some((pattern) => modelLower.includes(pattern)),
+  );
+}
 
-  for (const provider of PROVIDER_REGISTRY) {
-    if (provider.patterns.some((pattern) => modelLower.includes(pattern))) return provider.source;
-  }
-
-  return "LITELLM";
+export function extractModelSource(model: string): string {
+  return resolveProviderPattern(model)?.source ?? "LITELLM";
 }
 
 export function extractProvider(model: string): string {
-  const modelLower = model.toLowerCase();
   const prefix = extractProviderPrefix(model);
+  if (prefix === AWS_BEDROCK_PREFIX) return PROVIDER_LABELS.AWS;
+  return resolveProviderPattern(model)?.displayName ?? (prefix || "Unknown");
+}
 
-  if (prefix) {
-    for (const provider of PROVIDER_REGISTRY) {
-      if (provider.prefixes.includes(prefix)) return provider.displayName;
-    }
-  }
-
-  for (const provider of PROVIDER_REGISTRY) {
-    if (provider.patterns.some((pattern) => modelLower.includes(pattern)))
-      return provider.displayName;
-  }
-
-  return prefix || "Unknown";
+export function extractModelHost(model: string): ModelHost | undefined {
+  const prefix = extractProviderPrefix(model);
+  return prefix ? MODEL_HOST_BY_PREFIX.get(prefix) : undefined;
 }
 
 export function extractModelName(model: string): string {

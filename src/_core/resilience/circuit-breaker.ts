@@ -189,7 +189,7 @@ export class CircuitBreaker {
 }
 
 let meteringCircuitBreaker: CircuitBreaker | null = null;
-let enforcementCircuitBreaker: CircuitBreaker | null = null;
+const enforcementCircuitBreakers = new Map<string, CircuitBreaker>();
 
 export function getMeteringCircuitBreaker(
   config?: Partial<CircuitBreakerConfig>,
@@ -202,14 +202,13 @@ export function getMeteringCircuitBreaker(
   return meteringCircuitBreaker;
 }
 
-export function getEnforcementCircuitBreaker(
-  config?: Partial<CircuitBreakerConfig>,
-): CircuitBreaker {
-  if (!enforcementCircuitBreaker) {
-    const finalConfig = config ? { ...DEFAULT_CIRCUIT_CONFIG, ...config } : DEFAULT_CIRCUIT_CONFIG;
-    enforcementCircuitBreaker = new CircuitBreaker(finalConfig, enforcementFailureStrategy);
-  }
-  return enforcementCircuitBreaker;
+export function getEnforcementCircuitBreaker(scopeKey: string): CircuitBreaker {
+  const existing = enforcementCircuitBreakers.get(scopeKey);
+  if (existing) return existing;
+
+  const created = new CircuitBreaker(DEFAULT_CIRCUIT_CONFIG, enforcementFailureStrategy);
+  enforcementCircuitBreakers.set(scopeKey, created);
+  return created;
 }
 
 export function resetMeteringCircuitBreaker(): void {
@@ -219,11 +218,12 @@ export function resetMeteringCircuitBreaker(): void {
   meteringCircuitBreaker = null;
 }
 
-export function resetEnforcementCircuitBreaker(): void {
-  if (enforcementCircuitBreaker) {
-    enforcementCircuitBreaker.reset();
-  }
-  enforcementCircuitBreaker = null;
+export function forgetEnforcementCircuitBreaker(scopeKey: string): void {
+  enforcementCircuitBreakers.delete(scopeKey);
+}
+
+export function resetEnforcementCircuitBreakers(): void {
+  enforcementCircuitBreakers.clear();
 }
 
 export function executeWithMeteringCircuitBreaker<T>(
@@ -233,7 +233,8 @@ export function executeWithMeteringCircuitBreaker<T>(
 }
 
 export function executeWithEnforcementCircuitBreaker<T>(
+  scopeKey: string,
   fn: (isProbe: boolean) => Promise<T>,
 ): Promise<T> {
-  return getEnforcementCircuitBreaker().execute(fn);
+  return getEnforcementCircuitBreaker(scopeKey).execute(fn);
 }

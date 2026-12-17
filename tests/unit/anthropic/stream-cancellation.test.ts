@@ -253,14 +253,21 @@ describe("messages.create failing mid-stream", () => {
     const bodies = installRoutingFetch(failingSseResponse);
     const receivedTypes: string[] = [];
 
-    await expect(drain(await startStreamingCreate(), receivedTypes)).rejects.toThrow();
+    const failure = await drain(await startStreamingCreate(), receivedTypes).then(
+      () => undefined,
+      (error: Error) => error,
+    );
 
+    expect(failure).toBeInstanceOf(Error);
     expect(receivedTypes).toEqual(["message_start", "content_block_start", "content_block_delta"]);
-    expect(await waitForMetering(bodies)).toMatchObject({
+    const metered = await waitForMetering(bodies);
+    expect(metered).toMatchObject({
       stopReason: "ERROR",
+      errorReason: failure?.message,
       inputTokenCount: 10,
       isStreamed: true,
     });
+    expect(metered).not.toHaveProperty("errorCode");
     await settle();
     expect(bodies).toHaveLength(1);
   });
@@ -326,12 +333,15 @@ describe("messages.stream failing mid-stream", () => {
 
     const stream = createClient().messages.stream(REQUEST as any);
 
-    await expect(stream.done()).rejects.toThrow();
+    await expect(stream.done()).rejects.toThrow("upstream connection reset");
 
-    expect(await waitForMetering(bodies)).toMatchObject({
+    const metered = await waitForMetering(bodies);
+    expect(metered).toMatchObject({
       stopReason: "ERROR",
       isStreamed: true,
+      errorReason: expect.stringContaining("upstream connection reset"),
     });
+    expect(metered).not.toHaveProperty("errorCode");
     await settle();
     expect(bodies).toHaveLength(1);
   });
@@ -350,6 +360,22 @@ describe("messages.stream failing mid-stream", () => {
     });
     await settle();
     expect(bodies).toHaveLength(1);
+  });
+
+  it("sends the status code and the provider's reason when the request is refused", async () => {
+    const bodies = installRoutingFetch(unauthorizedResponse);
+
+    const stream = createClient().messages.stream(REQUEST as any);
+
+    await expect(stream.done()).rejects.toMatchObject({ status: 401 });
+
+    const body = await waitForMetering(bodies);
+    expect(body).toMatchObject({
+      stopReason: "ERROR",
+      errorCode: 401,
+      errorReason: expect.stringContaining("invalid api key"),
+    });
+    expect(body).not.toHaveProperty("billingSkipped");
   });
 });
 

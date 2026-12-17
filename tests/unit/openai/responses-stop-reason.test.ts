@@ -247,7 +247,11 @@ describe("ResponsesInterface stop reason metering", () => {
     await flushPromises();
 
     expect(sendToRevenium).toHaveBeenCalledWith(
-      expect.objectContaining({ stopReason: "ERROR", model: "gpt-4o-mini" }),
+      expect.objectContaining({
+        stopReason: "ERROR",
+        model: "gpt-4o-mini",
+        errorReason: "upstream failure",
+      }),
       expect.anything(),
     );
   });

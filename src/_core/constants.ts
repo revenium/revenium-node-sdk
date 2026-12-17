@@ -1,5 +1,7 @@
 export const DEFAULT_REVENIUM_BASE_URL = "https://api.revenium.ai";
 
+export const METERING_API_KEY_PREFIX = "rev_mk_";
+
 export const DEFAULT_IMAGE_MODEL = "dall-e-2";
 
 export const CIRCUIT_BREAKER_CONFIG = {
@@ -16,6 +18,8 @@ export const RETRY_CONFIG = {
   JITTER_FACTOR: 0.1,
   MAX_RETRY_AFTER_SECONDS: 60,
 } as const;
+
+export const HTTP_FORBIDDEN = 403;
 
 export const HTTP_CONFLICT = 409;
 
@@ -40,11 +44,13 @@ export const ERROR_MESSAGE_PATTERNS_TYPE_CONFIG = ["config", "key", "unauthorize
 export const ENV_VARS = {
   REVENIUM_API_KEY: "REVENIUM_METERING_API_KEY",
   REVENIUM_API_KEY_ALT: "REVENIUM_API_KEY",
+  WRITE_API_KEY: "REVENIUM_WRITE_API_KEY",
   REVENIUM_BASE_URL: "REVENIUM_METERING_BASE_URL",
   REVENIUM_BASE_URL_ALT: "REVENIUM_BASE_URL",
   DEBUG: "REVENIUM_DEBUG",
   PRINT_SUMMARY: "REVENIUM_PRINT_SUMMARY",
   TEAM_ID: "REVENIUM_TEAM_ID",
+  AGENT_VERSION: "REVENIUM_AGENT_VERSION",
   ENFORCEMENT_BASE_URL: "REVENIUM_ENFORCEMENT_BASE_URL",
   ENFORCEMENT_POLL_INTERVAL: "REVENIUM_CB_POLL_INTERVAL_SECONDS",
   CAPTURE_PROMPTS: "REVENIUM_CAPTURE_PROMPTS",
@@ -70,6 +76,7 @@ export const API_ENDPOINTS = {
   TOOL_EVENTS: "/tool/events",
   JOBS: "/profitstream/v2/api/jobs",
   ENFORCEMENT_RULES: "/profitstream/v2/api/ai/enforcement-rules",
+  ENFORCEMENT_COVERAGE_SUFFIX: "/coverage",
 } as const;
 
 export const BUFFER_CONFIG = {
@@ -93,4 +100,13 @@ export const SUMMARY_PRINTER_CONFIG = {
   MAX_RETRIES: 3,
   RETRY_DELAY: 2000,
   FETCH_TIMEOUT: 10000,
+} as const;
+
+export const PROVIDER_LABELS = {
+  OPENAI: "OpenAI",
+  ANTHROPIC: "Anthropic",
+  GOOGLE: "Google",
+  AZURE: "Azure",
+  AWS: "AWS",
+  FOUNDRY: "Foundry",
 } as const;

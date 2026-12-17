@@ -67,6 +67,18 @@ describe("fal Initialize", () => {
     expect(getConfig()?.printSummary).toBe("json");
   });
 
+  it("keeps the agent version passed in config", () => {
+    Initialize({ reveniumApiKey: ORG_A_KEY, agentVersion: "2.1.238" });
+
+    expect(getConfig()?.agentVersion).toBe("2.1.238");
+  });
+
+  it("keeps the write key passed in config", () => {
+    Initialize({ reveniumApiKey: ORG_A_KEY, reveniumWriteApiKey: "rev_sk_code" });
+
+    expect(getConfig()?.reveniumWriteApiKey).toBe("rev_sk_code");
+  });
+
   it("loads the .env in the working directory on the first call with config", () => {
     delete process.env.FAL_KEY;
 

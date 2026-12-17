@@ -1,4 +1,3 @@
-import { randomUUID } from "crypto";
 import { createFalClient } from "@fal-ai/client";
 import type { FalClient } from "@fal-ai/client";
 import { getLogger } from "../_core/config/manager.js";
@@ -103,7 +102,7 @@ export class ReveniumFal {
       input: options.input,
       result: result.data,
       isStreamed: false,
-      requestId: result.requestId || randomUUID(),
+      requestId: result.requestId,
       usageMetadata: metadata,
       enforcementScope,
     });

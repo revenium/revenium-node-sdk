@@ -1,4 +1,9 @@
-import { createReveniumConfig, createMockFetch } from "../../helpers/fixtures";
+import {
+  createReveniumConfig,
+  createMockFetch,
+  runInWorkingDir,
+  useIsolatedReveniumEnvironment,
+} from "../../helpers/fixtures";
 import type { JobResource } from "../../../src/_core/types/jobs";
 
 let setJobContext: typeof import("../../../src/_core/jobs/job-context").setJobContext;
@@ -23,6 +28,8 @@ const mockJobResource: JobResource = {
 };
 
 const originalFetch = global.fetch;
+
+useIsolatedReveniumEnvironment();
 
 beforeEach(async () => {
   jest.resetModules();
@@ -228,6 +235,12 @@ describe("JobContext class", () => {
     expect(ctx).toBeDefined();
 
     delete process.env.REVENIUM_TEAM_ID;
+  });
+
+  it("resolves teamId from a .env file without an initialized provider", () => {
+    runInWorkingDir({ "app/.env": { REVENIUM_TEAM_ID: "env-file-team" } }, () => {
+      expect(() => new JobContext({ jobId: "job-env-file" })).not.toThrow();
+    });
   });
 
   it("throws when teamId cannot be resolved", () => {

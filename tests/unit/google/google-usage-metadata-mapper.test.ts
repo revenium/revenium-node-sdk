@@ -1,5 +1,6 @@
 import { UsageMetadata } from "../../../src/_core/types";
-import { mapGoogleUsageMetadata } from "../../../src/google/utils";
+import { buildMetadataFields } from "../../../src/_core/metadata/metadata-builder";
+import { buildGoogleEnforcementCriteria, mapGoogleUsageMetadata } from "../../../src/google/utils";
 
 describe("mapGoogleUsageMetadata", () => {
   it("maps job fields from GoogleUsageMetadata to UsageMetadata", () => {
@@ -150,6 +151,10 @@ describe("mapGoogleUsageMetadata", () => {
       traceId: "trace-1",
       responseQualityScore: 0.75,
       agent: "support-bot",
+      squadId: "support-squad",
+      squadName: "Support Squad",
+      squadRole: "triage",
+      agentVersion: "2.1.238",
       capturePrompts: true,
       agenticJobId: "job-1",
       agenticJobName: "nightly",
@@ -165,10 +170,17 @@ describe("mapGoogleUsageMetadata", () => {
       ticketId: "FRONT-3361",
       operationSubtype: "inpainting",
       errorReason: "none",
+      errorCode: 429,
+      billingSkipped: true,
+      skipReason: "RATE_LIMITED",
       credentialAlias: "primary",
       mediationLatency: 42,
       systemFingerprint: "fp-1",
       temperature: 0.2,
+      inferenceGeo: "us",
+      modelHost: "vertex",
+      requestedServiceTier: "priority",
+      actualServiceTier: "default",
       idempotencyKey: "idem-1",
       skillName: "lead-qualification",
       skillSource: "projectSettings",
@@ -192,8 +204,78 @@ describe("mapGoogleUsageMetadata", () => {
       prompt_length: 412,
       query_source: "sdk",
       subagent_type: "explore",
+      ccrSessionId: "session_01",
+      clientSurface: "claude-code-desktop",
+      codingAssistantAccountUuid: "acct-uuid-1",
+      entrypoint: "sdk-ts",
+      subscriptionTier: "pro",
+      subscriberEmailSource: "oauth",
+      ccr_session_id: "session_01",
+      client_surface: "claude-code-desktop",
+      coding_assistant_account_uuid: "acct-uuid-1",
+      subscription_tier: "pro",
+      subscriber_email_source: "oauth",
     };
 
     expect(mapGoogleUsageMetadata(sharedFields)).toEqual(sharedFields);
   });
+});
+
+describe("Google credential alias", () => {
+  afterEach(() => {
+    delete process.env.REVENIUM_CREDENTIAL_ALIAS;
+  });
+
+  it("checks the credential alias unless a flat credential field is set", () => {
+    const aliasOnly = buildGoogleEnforcementCriteria("gemini-2.5-flash", {
+      credentialAlias: "g-key",
+    });
+    const flatCredential = buildGoogleEnforcementCriteria("gemini-2.5-flash", {
+      credentialAlias: "g-key",
+      subscriberCredentialName: "n",
+      subscriberCredential: "v",
+    });
+
+    expect(aliasOnly.credential).toBe("g-key");
+    expect(flatCredential.credential).toBe("n");
+  });
+
+  it("keeps the credential built from flat fields instead of naming it after the alias", () => {
+    process.env.REVENIUM_CREDENTIAL_ALIAS = "env-alias";
+
+    const flat = buildMetadataFields(mapGoogleUsageMetadata({ subscriberCredential: "sk-1" }));
+    const aliasOnly = buildMetadataFields(mapGoogleUsageMetadata({ traceId: "t" }));
+
+    expect(flat.subscriber).toEqual({ credential: { name: "apiKey", value: "sk-1" } });
+    expect(aliasOnly.subscriber).toEqual({ credential: { name: "env-alias" } });
+  });
+
+  it("names the credential from subscriberCredentialName alone in the record and the cost control check", () => {
+    process.env.REVENIUM_CREDENTIAL_ALIAS = "env-alias";
+    const meta = { subscriberCredentialName: "team-a", credentialAlias: "call-alias" };
+
+    const record = buildMetadataFields(mapGoogleUsageMetadata(meta));
+    const criteria = buildGoogleEnforcementCriteria("gemini-2.5-flash", meta);
+
+    expect(record.subscriber).toEqual({ credential: { name: "team-a" } });
+    expect(criteria.credential).toBe("team-a");
+  });
+
+  it.each([
+    { subscriberCredentialName: "" },
+    { subscriberCredentialName: "  " },
+    { subscriberCredential: "" },
+    { subscriberCredentialName: " ", subscriberCredential: "" },
+  ])(
+    "checks the alias the record carries when the flat credential fields are blank: %o",
+    (flat) => {
+      const meta = { ...flat, credentialAlias: "g-key" };
+
+      const record = buildMetadataFields(mapGoogleUsageMetadata(meta));
+      const criteria = buildGoogleEnforcementCriteria("gemini-2.5-flash", meta);
+
+      expect(record.subscriber).toMatchObject({ credential: { name: "g-key" } });
+      expect(criteria.credential).toBe("g-key");
+    },
+  );
 });

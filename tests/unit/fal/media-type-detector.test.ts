@@ -2,6 +2,8 @@ import {
   detectFromEndpointId,
   correctFromResponse,
   detectMediaType,
+  detectImageSubtype,
+  detectVideoSubtype,
 } from "../../../src/fal/media-type-detector";
 
 beforeEach(() => {
@@ -64,6 +66,23 @@ describe("detectFromEndpointId", () => {
 
   it("defaults to IMAGE for unknown endpoints", () => {
     expect(detectFromEndpointId("fal-ai/unknown-model-xyz")).toBe("IMAGE");
+  });
+
+  it.each([
+    "fal-ai/clarity-upscaler",
+    "fal-ai/esrgan",
+    "fal-ai/image-apps-v2/outpaint",
+    "fal-ai/qwen-image/edit",
+    "fal-ai/imageutils/rembg",
+  ])("detects %s as IMAGE without the unknown endpoint warning", (endpointId) => {
+    const warn = jest.spyOn(console, "warn").mockImplementation(() => undefined);
+
+    expect(detectFromEndpointId(endpointId)).toBe("IMAGE");
+    expect(warn).not.toHaveBeenCalled();
+    detectFromEndpointId("fal-ai/unknown-model-xyz");
+    expect(warn).toHaveBeenCalledTimes(1);
+
+    warn.mockRestore();
   });
 });
 
@@ -142,5 +161,45 @@ describe("detectMediaType", () => {
 
   it("combines endpoint detection with response correction", () => {
     expect(detectMediaType("fal-ai/flux/dev", { images: [{ url: "test.png" }] })).toBe("IMAGE");
+  });
+});
+
+describe("detectImageSubtype", () => {
+  it.each([
+    ["fal-ai/clarity-upscaler", "upscale"],
+    ["fal-ai/esrgan", "upscale"],
+    ["fal-ai/aura-sr", "upscale"],
+    ["fal-ai/flux-pro/v1/fill", "inpainting"],
+    ["fal-ai/flux-lora/inpainting", "inpainting"],
+    ["fal-ai/flux-pro/kontext", "edit"],
+    ["fal-ai/flux/dev/image-to-image", "edit"],
+    ["fal-ai/bria/background/remove", "edit"],
+    ["fal-ai/recraft/v3/text-to-image", "generation"],
+    ["fal-ai/flux-pro/kontext/text-to-image", "generation"],
+    ["fal-ai/flux/schnell", "generation"],
+    ["fal-ai/image-apps-v2/outpaint", "inpainting"],
+    ["fal-ai/bria/eraser", "inpainting"],
+    ["fal-ai/drct-super-resolution", "upscale"],
+    ["fal-ai/qwen-image/edit", "edit"],
+    ["fal-ai/face-swap", "edit"],
+    ["fal-ai/imageutils/rembg", "edit"],
+    ["fal-ai/kling/v1-5/kolors-virtual-try-on", "edit"],
+    ["FAL-AI/CLARITY-UPSCALER", "upscale"],
+  ])("detects %s as %s", (endpointId, expected) => {
+    expect(detectImageSubtype(endpointId)).toBe(expected);
+  });
+});
+
+describe("detectVideoSubtype", () => {
+  it.each([
+    ["fal-ai/topaz/upscale/video", "upscale"],
+    ["fal-ai/ltx-video/extend", "extend"],
+    ["fal-ai/wan-vace", "edit"],
+    ["fal-ai/hunyuan-video/video-to-video", "edit"],
+    ["fal-ai/kling-video/v2/master/text-to-video", "generation"],
+    ["fal-ai/wan/v2.2-a14b/video/edit", "edit"],
+    ["FAL-AI/LTX-VIDEO/EXTEND", "extend"],
+  ])("detects %s as %s", (endpointId, expected) => {
+    expect(detectVideoSubtype(endpointId)).toBe(expected);
   });
 });

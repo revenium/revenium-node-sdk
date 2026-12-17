@@ -320,8 +320,10 @@ describe("LiteLLM initialize", () => {
     expect(
       configure({
         reveniumMeteringApiKey: "hak_configured_key",
+        reveniumWriteApiKey: "rev_sk_configured",
         reveniumMeteringBaseUrl: "https://api.revenium.ai",
         litellmProxyUrl: "http://localhost:4000",
+        agentVersion: "2.1.238",
         maxRetries: 2,
         bufferMaxSize: 50000,
       }),
@@ -330,9 +332,40 @@ describe("LiteLLM initialize", () => {
     expect(isHttpClientPatched()).toBe(true);
     expect(getConfig()).toMatchObject({
       reveniumApiKey: "hak_configured_key",
+      reveniumWriteApiKey: "rev_sk_configured",
+      agentVersion: "2.1.238",
       maxRetries: 2,
       bufferMaxSize: 50000,
     });
+  });
+
+  it("drops the previous organization's write key and team when configure() switches keys", async () => {
+    const proxy = {
+      reveniumMeteringBaseUrl: "https://api.revenium.ai",
+      litellmProxyUrl: "http://localhost:4000",
+    };
+
+    expect(
+      configure({
+        ...proxy,
+        reveniumMeteringApiKey: "hak_org_a_key",
+        reveniumWriteApiKey: "rev_sk_org_a",
+        teamId: "team-org-a",
+      }),
+    ).toBe(true);
+    expect(configure({ ...proxy, reveniumMeteringApiKey: "hak_org_b_key" })).toBe(true);
+    expect(getConfig()?.reveniumWriteApiKey).toBeUndefined();
+    expect(getConfig()?.reveniumTeamId).toBeUndefined();
+
+    expect(
+      configure({
+        ...proxy,
+        reveniumMeteringApiKey: "hak_org_b_key",
+        reveniumWriteApiKey: "rev_sk_org_b",
+      }),
+    ).toBe(true);
+    expect(configure({ ...proxy, reveniumMeteringApiKey: "hak_org_b_key" })).toBe(true);
+    expect(getConfig()?.reveniumWriteApiKey).toBe("rev_sk_org_b");
   });
 
   it("rejects an invalid configure() payload without patching", async () => {

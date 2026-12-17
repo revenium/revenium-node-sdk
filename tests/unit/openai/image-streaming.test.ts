@@ -206,8 +206,59 @@ describe("OpenAI streamed image metering", () => {
     const payloads = meteredPayloads();
     expect(payloads).toHaveLength(1);
     expect(payloads[0].stopReason).toBe("ERROR");
+    expect(payloads[0].errorReason).toBe("stream exploded");
     expect(payloads[0].actualImageCount).toBe(0);
   });
+
+  it("sends the status of an image stream the provider refuses mid-flight", async () => {
+    const refusal = Object.assign(new Error("Rate limit reached for gpt-image-1"), { status: 429 });
+    const images = buildImages(
+      throwingStream([partialEvent("image_generation.partial_image")], refusal),
+    );
+
+    const stream = await images.generate({
+      model: "gpt-image-1",
+      prompt: "a cat",
+      stream: true,
+    } as never);
+
+    await expect(drain(stream)).rejects.toBe(refusal);
+    await flushPromises();
+
+    expect(JSON.parse(JSON.stringify(meteredPayloads()[0]))).toMatchObject({
+      stopReason: "ERROR",
+      errorCode: 429,
+      errorReason: "Rate limit reached for gpt-image-1",
+    });
+  });
+
+  it.each(["generate", "edit"] as const)(
+    "meters a streamed %s the provider rejects before the stream opens as one streamed ERROR record",
+    async (method) => {
+      const rejection = new Error("stream refused");
+      const images = new middleware.ImagesInterface(
+        { [method]: jest.fn().mockRejectedValue(rejection) } as never,
+        createReveniumConfig() as never,
+        providerInfo,
+      );
+
+      await expect(
+        images[method]({ model: "gpt-image-1", prompt: "a cat", stream: true } as never),
+      ).rejects.toBe(rejection);
+      await flushPromises();
+
+      const payloads = meteredPayloads();
+      expect(payloads).toHaveLength(1);
+      expect(payloads[0]).toEqual(
+        expect.objectContaining({
+          stopReason: "ERROR",
+          errorReason: "stream refused",
+          isStreamed: true,
+          actualImageCount: 0,
+        }),
+      );
+    },
+  );
 
   it("keeps the completed images when the stream fails after a completion event", async () => {
     const images = buildImages(

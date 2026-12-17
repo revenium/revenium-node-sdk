@@ -56,8 +56,12 @@ const EMPTY_CACHE: CachedEnforcementSnapshot = {
   departmentBlockBalances: new Map(),
 };
 
-let cachedSnapshot: CachedEnforcementSnapshot = EMPTY_CACHE;
-let loadedAt: number | null = null;
+interface LoadedSnapshot {
+  snapshot: CachedEnforcementSnapshot;
+  loadedAt: number;
+}
+
+const loadedSnapshots = new Map<string, LoadedSnapshot>();
 
 function outranks(candidate: EnforcementGroupEntry, incumbent: EnforcementGroupEntry): boolean {
   if (candidate.breached !== incumbent.breached) return candidate.breached;
@@ -81,32 +85,43 @@ function foldGroupEntries(
   return entries;
 }
 
-export function getRulesAgeMs(): number | null {
-  return loadedAt === null ? null : performance.now() - loadedAt;
+function ageOf(loaded: LoadedSnapshot): number {
+  return performance.now() - loaded.loadedAt;
+}
+
+export function getRulesAgeMs(scopeKey: string): number | null {
+  const loaded = loadedSnapshots.get(scopeKey);
+  return loaded ? ageOf(loaded) : null;
 }
 
 export function isFreshRuleAge(ageMs: number | null): boolean {
   return ageMs !== null && ageMs <= ENFORCEMENT_CONFIG.MAX_RULE_AGE;
 }
 
-export function getSnapshot(): CachedEnforcementSnapshot {
-  return isFreshRuleAge(getRulesAgeMs()) ? cachedSnapshot : EMPTY_CACHE;
+export function getSnapshot(scopeKey: string | null): CachedEnforcementSnapshot {
+  const loaded = scopeKey === null ? undefined : loadedSnapshots.get(scopeKey);
+  return loaded && isFreshRuleAge(ageOf(loaded)) ? loaded.snapshot : EMPTY_CACHE;
 }
 
-export function getRules(): EnforcementRule[] {
-  return getSnapshot().rules.map((cached) => cached.rule);
+export function getRules(scopeKey: string): EnforcementRule[] {
+  return getSnapshot(scopeKey).rules.map((cached) => cached.rule);
 }
 
-export function setRules(snapshot: EnforcementSnapshot): void {
-  cachedSnapshot = {
-    rules: snapshot.rules.map((rule) => ({ rule, groupEntries: foldGroupEntries(rule) })),
-    departmentBlocks: snapshot.departmentBlocks,
-    departmentBlockBalances: snapshot.departmentBlockBalances,
-  };
-  loadedAt = performance.now();
+export function setRules(scopeKey: string, snapshot: EnforcementSnapshot): void {
+  loadedSnapshots.set(scopeKey, {
+    snapshot: {
+      rules: snapshot.rules.map((rule) => ({ rule, groupEntries: foldGroupEntries(rule) })),
+      departmentBlocks: snapshot.departmentBlocks,
+      departmentBlockBalances: snapshot.departmentBlockBalances,
+    },
+    loadedAt: performance.now(),
+  });
+}
+
+export function forgetRules(scopeKey: string): void {
+  loadedSnapshots.delete(scopeKey);
 }
 
 export function clearCache(): void {
-  cachedSnapshot = EMPTY_CACHE;
-  loadedAt = null;
+  loadedSnapshots.clear();
 }

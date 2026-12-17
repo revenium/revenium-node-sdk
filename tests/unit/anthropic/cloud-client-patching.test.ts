@@ -10,10 +10,34 @@ import type { Logger } from "../../../src/_core/types/index";
 
 const BEDROCK_BASE_URL = "https://bedrock-runtime.us-east-1.amazonaws.com";
 const FOUNDRY_BASE_URL = "https://acme.services.ai.azure.com/anthropic/";
+const GOOGLE_CLOUD_BASE_URL =
+  "https://claude.googleapis.com/v1/projects/acme/locations/global/workspaces/acme";
+
+const BATCH_ID = "msgbatch_01";
+
+async function parsedMessage(): Promise<unknown> {
+  return JSON.parse(await jsonResponse().text());
+}
 
 function separateCopyClient(baseURL: string, create: (params: unknown) => Promise<unknown>) {
-  class SeparateCopyMessages {
+  class SeparateCopyBatches {
     _client = { baseURL };
+    async retrieve(batchId: string): Promise<unknown> {
+      return { id: batchId, ended_at: "2026-11-01T11:00:00.000Z" };
+    }
+    async results(_batchId: string): Promise<AsyncIterable<unknown>> {
+      const message = await parsedMessage();
+      return {
+        async *[Symbol.asyncIterator]() {
+          yield { custom_id: "first", result: { type: "succeeded", message } };
+        },
+      };
+    }
+  }
+  class SeparateCopyMessages {
+    static Batches = SeparateCopyBatches;
+    _client = { baseURL };
+    batches = new SeparateCopyBatches();
     create(params: unknown): Promise<unknown> {
       return create(params);
     }
@@ -34,10 +58,6 @@ function separateCopyClient(baseURL: string, create: (params: unknown) => Promis
 function separateCopyCloudModule(create: (params: unknown) => Promise<unknown>) {
   const { CloudClient, ...classes } = separateCopyClient(BEDROCK_BASE_URL, create);
   return { AnthropicBedrock: CloudClient, ...classes };
-}
-
-async function parsedMessage(): Promise<unknown> {
-  return JSON.parse(await jsonResponse().text());
 }
 
 class APIUserAbortError extends Error {}
@@ -166,6 +186,53 @@ describe("cloud clients on their own @anthropic-ai/sdk copy", () => {
       await new AnthropicFoundry().messages.create(REQUEST);
 
       expect(await waitForMetering(bodies)).toMatchObject({ provider: "Foundry" });
+      await settle();
+      expect(bodies).toHaveLength(1);
+    });
+  });
+
+  describe("AnthropicGoogleCloud", () => {
+    afterEach(() => {
+      jest.dontMock("@anthropic-ai/google-cloud-sdk");
+    });
+
+    it("meters a call through the separate copy once, labelled Google", async () => {
+      const { CloudClient: AnthropicGoogleCloud } = separateCopyClient(
+        GOOGLE_CLOUD_BASE_URL,
+        parsedMessage,
+      );
+      jest.doMock("@anthropic-ai/google-cloud-sdk", () => ({ AnthropicGoogleCloud }), {
+        virtual: !isInstalled("@anthropic-ai/google-cloud-sdk"),
+      });
+      await loadMiddleware();
+      const bodies = installRoutingFetch(jsonResponse);
+      wrapper.patchAnthropic();
+
+      await new AnthropicGoogleCloud().messages.create(REQUEST);
+
+      expect(await waitForMetering(bodies)).toMatchObject({ provider: "Google" });
+      await settle();
+      expect(bodies).toHaveLength(1);
+    });
+
+    it("meters batch results read through the separate copy as Google with no model host", async () => {
+      const { CloudClient: AnthropicGoogleCloud } = separateCopyClient(
+        GOOGLE_CLOUD_BASE_URL,
+        parsedMessage,
+      );
+      jest.doMock("@anthropic-ai/google-cloud-sdk", () => ({ AnthropicGoogleCloud }), {
+        virtual: !isInstalled("@anthropic-ai/google-cloud-sdk"),
+      });
+      await loadMiddleware();
+      const bodies = installRoutingFetch(jsonResponse);
+      wrapper.patchAnthropic();
+
+      const lines = await new AnthropicGoogleCloud().messages.batches.results(BATCH_ID);
+      for await (const line of lines) expect(line).toMatchObject({ custom_id: "first" });
+
+      const body = await waitForMetering(bodies);
+      expect(body).toMatchObject({ provider: "Google", pricingTier: "BATCH" });
+      expect(body).not.toHaveProperty("modelHost");
       await settle();
       expect(bodies).toHaveLength(1);
     });

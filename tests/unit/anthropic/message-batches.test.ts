@@ -4,10 +4,11 @@ import {
   REQUEST,
   jsonResponse,
   setupAnthropicMetering,
+  useReveniumConfig,
 } from "../../helpers/anthropic-metering";
 import {
   REVENIUM_BASE_URL,
-  createReveniumConfig,
+  captureUnhandledRejections,
   installRoutingFetch,
   settle,
   waitForMetering,
@@ -16,6 +17,8 @@ import {
 const BATCH_ID = "msgbatch_01";
 const BATCH_ENDED_AT = "2026-11-01T11:00:00.000Z";
 const RESULTS_URL = `${DIRECT_BASE_URL}/v1/messages/batches/${BATCH_ID}/results`;
+const GOOGLE_CLOUD_BASE_URL =
+  "https://claude.googleapis.com/v1/projects/test-project/locations/global/workspaces/test-workspace";
 
 const BATCH = {
   id: BATCH_ID,
@@ -109,11 +112,6 @@ function meteringIdempotencyKeys(): string[] {
   return meteringHeaders("Idempotency-Key");
 }
 
-async function useReveniumConfig(overrides: Parameters<typeof createReveniumConfig>[0]) {
-  const { setConfig } = await import("../../../src/_core/config/manager");
-  setConfig(createReveniumConfig({ reveniumBaseUrl: REVENIUM_BASE_URL, ...overrides }));
-}
-
 function installRejectingMeteringFetch(lines: unknown[]): void {
   const provider = batchProvider(lines);
   global.fetch = jest.fn(async (url: unknown) =>
@@ -121,21 +119,6 @@ function installRejectingMeteringFetch(lines: unknown[]): void {
       ? new Response("{}", { status: 400, headers: { "content-type": "application/json" } })
       : provider(String(url)),
   ) as unknown as typeof fetch;
-}
-
-async function captureUnhandledRejections(run: () => Promise<void>): Promise<unknown[]> {
-  const rejections: unknown[] = [];
-  const onUnhandledRejection = (reason: unknown): void => {
-    rejections.push(reason);
-  };
-  process.on("unhandledRejection", onUnhandledRejection);
-  try {
-    await run();
-    await settle();
-  } finally {
-    process.off("unhandledRejection", onUnhandledRejection);
-  }
-  return rejections;
 }
 
 const harness = setupAnthropicMetering();
@@ -214,6 +197,48 @@ describe("messages.batches.results", () => {
         }),
       ]),
     );
+  });
+
+  it("meters batch results read through Google Cloud (Anthropic managed) as Google with no model host", async () => {
+    const bodies = installRoutingFetch(batchProvider(SUCCEEDED_LINES));
+
+    await collectLines(
+      harness.createClient(GOOGLE_CLOUD_BASE_URL).messages.batches.results(BATCH_ID),
+    );
+    await waitForMetering(bodies);
+    await settle();
+
+    expect(bodies).toHaveLength(2);
+    for (const body of bodies) {
+      expect(body).toMatchObject({
+        provider: "Google",
+        modelSource: "ANTHROPIC",
+        pricingTier: "BATCH",
+      });
+      expect(body).not.toHaveProperty("modelHost");
+    }
+  });
+
+  it("sends the tier each batch result reports it was served at", async () => {
+    const message = batchMessage("msg_batch_tier", 12, 4);
+    const bodies = installRoutingFetch(
+      batchProvider([
+        {
+          custom_id: "tier",
+          result: {
+            type: "succeeded",
+            message: { ...message, usage: { ...message.usage, service_tier: "batch" } },
+          },
+        },
+      ]),
+    );
+
+    await collectLines(harness.createClient(DIRECT_BASE_URL).messages.batches.results(BATCH_ID));
+    const body = await waitForMetering(bodies);
+    await settle();
+
+    expect(body).toMatchObject({ pricingTier: "BATCH", actualServiceTier: "batch" });
+    expect(body).not.toHaveProperty("requestedServiceTier");
   });
 
   it("dates each batch record at the batch end with no latency", async () => {
@@ -332,6 +357,28 @@ describe("messages.batches.results", () => {
     });
 
     expect(meteringIdempotencyKeys()).toHaveLength(lines.length);
+    expect(readLines).toEqual(lines);
+    expect(rejections).toEqual([]);
+  });
+
+  it("returns every result and leaves no unhandled rejection when the metering callback itself rejects", async () => {
+    const { MAX_IN_FLIGHT_BATCH_RECORDS, instrumentBatchResults } =
+      await import("../../../src/anthropic/batch-results");
+    const lines = succeededLines(MAX_IN_FLIGHT_BATCH_RECORDS + 5);
+    const decoder = instrumentBatchResults(
+      {
+        async *[Symbol.asyncIterator]() {
+          yield* lines as never[];
+        },
+      },
+      () => Promise.reject(new Error("metering rejected")),
+    );
+    let readLines: unknown[] = [];
+
+    const rejections = await captureUnhandledRejections(async () => {
+      readLines = await collectLines(Promise.resolve(decoder));
+    });
+
     expect(readLines).toEqual(lines);
     expect(rejections).toEqual([]);
   });

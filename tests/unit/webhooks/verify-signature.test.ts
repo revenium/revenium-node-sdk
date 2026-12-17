@@ -146,6 +146,48 @@ describe("verifySignature", () => {
     ).toBe(false);
   });
 
+  it.each([
+    { secrets: [""], blankKey: "" },
+    { secrets: ["", ""], blankKey: "" },
+    { secrets: [" "], blankKey: " " },
+    { secrets: ["\t", ""], blankKey: "\t" },
+  ])("returns false when every secret is blank: $secrets", ({ secrets, blankKey }) => {
+    const ts = nowSeconds();
+
+    expect(
+      verifySignature({
+        payload: body,
+        signatureHeader: sign(ts, body, blankKey),
+        timestampHeader: ts,
+        secrets,
+      }),
+    ).toBe(false);
+  });
+
+  it.each([
+    { order: "after", secrets: [secret, ""], blankKey: "" },
+    { order: "before", secrets: ["", secret], blankKey: "" },
+    { order: "after", secrets: [secret, " "], blankKey: " " },
+    { order: "before", secrets: ["\t", secret], blankKey: "\t" },
+  ])(
+    "rejects the blank key and accepts the real secret with a blank secret $order a real one: $secrets",
+    ({ secrets, blankKey }) => {
+      const ts = nowSeconds();
+      const verifyWith = (signingKey: string) =>
+        verifySignature({
+          payload: body,
+          signatureHeader: sign(ts, body, signingKey),
+          timestampHeader: ts,
+          secrets,
+        });
+
+      expect({ blankKey: verifyWith(blankKey), realSecret: verifyWith(secret) }).toEqual({
+        blankKey: false,
+        realSecret: true,
+      });
+    },
+  );
+
   it("returns false when secret does not match", () => {
     const ts = nowSeconds();
     const sig = sign(ts, body, secret);

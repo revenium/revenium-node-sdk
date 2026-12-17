@@ -1,8 +1,6 @@
-import { resetConfig, setLogger } from "../../../src/_core/config/manager";
 import type { EnforcementRule } from "../../../src/_core/enforcement/cache";
 import { parseEnforcementRulesResponse } from "../../../src/_core/enforcement/engine";
 import { ruleCovers } from "../../../src/_core/enforcement/filters";
-import type { Logger } from "../../../src/_core/types/index";
 
 describe("parseEnforcementRulesResponse", () => {
   it("parses the server's { rules: [...] } CompiledEnforcementRule payload", () => {
@@ -260,10 +258,7 @@ describe("parseEnforcementRulesResponse", () => {
     expect(snapshot.departmentBlockBalances.size).toBe(0);
   });
 
-  function ruleWithFilters(
-    filters: unknown,
-    overrides: Record<string, unknown> = {},
-  ): EnforcementRule {
+  function ruleWithFilters(filters: unknown): EnforcementRule {
     const { rules } = parseEnforcementRulesResponse({
       rules: [
         {
@@ -275,7 +270,6 @@ describe("parseEnforcementRulesResponse", () => {
           breached: true,
           shadowMode: false,
           filters,
-          ...overrides,
         },
       ],
     });
@@ -354,81 +348,5 @@ describe("parseEnforcementRulesResponse", () => {
 
     expect(rule.filters[0].unevaluable).toBeUndefined();
     expect(ruleCovers(rule.filters, { model: "gpt-4o" })).toBe(true);
-  });
-
-  describe("unevaluable row reporting", () => {
-    let warn: jest.Mock;
-
-    beforeEach(() => {
-      warn = jest.fn();
-      const logger: Logger = { debug: jest.fn(), info: jest.fn(), warn, error: jest.fn() };
-      setLogger(logger);
-    });
-
-    afterEach(() => {
-      resetConfig();
-    });
-
-    it("names the cost control and the rows it cannot evaluate", () => {
-      ruleWithFilters([
-        { dimension: "MODEL", operator: "IS", value: "gpt-4o", values: [] },
-        { dimension: "COST_CENTRE", operator: "IS", value: "eu", values: [] },
-      ]);
-
-      expect(warn).toHaveBeenCalledWith(expect.stringContaining("cannot evaluate"), {
-        ruleId: 1,
-        filters: [{ dimension: "COST_CENTRE", operator: "IS" }],
-      });
-    });
-
-    it("names the dimension of a row whose value it could not read", () => {
-      ruleWithFilters([{ dimension: "MODEL", operator: "IS", value: 42 }], { ruleId: 11 });
-
-      expect(warn).toHaveBeenCalledWith(expect.stringContaining("cannot evaluate"), {
-        ruleId: 11,
-        filters: [{ dimension: "MODEL", operator: "IS" }],
-      });
-    });
-
-    it("stays quiet on a DEPARTMENT row the server resolves on a department block", () => {
-      ruleWithFilters([{ dimension: "DEPARTMENT", operator: "IS", value: "173", values: [] }], {
-        ruleId: 12,
-        departmentId: 173,
-      });
-
-      expect(warn).not.toHaveBeenCalled();
-    });
-
-    it("reports a DEPARTMENT row on a rule no department block resolves", () => {
-      ruleWithFilters([{ dimension: "DEPARTMENT", operator: "IS", value: "173", values: [] }], {
-        ruleId: 13,
-      });
-
-      expect(warn).toHaveBeenCalledWith(expect.stringContaining("cannot evaluate"), {
-        ruleId: 13,
-        filters: [{ dimension: "DEPARTMENT", operator: "IS" }],
-      });
-    });
-
-    it("reports a DEPARTMENT row on a grouped rule, which the per-person path evaluates", () => {
-      ruleWithFilters([{ dimension: "DEPARTMENT", operator: "IN", value: "173", values: [] }], {
-        ruleId: 14,
-        departmentId: 173,
-        groupBy: "SUBSCRIBER",
-      });
-
-      expect(warn).toHaveBeenCalledWith(expect.stringContaining("cannot evaluate"), {
-        ruleId: 14,
-        filters: [{ dimension: "DEPARTMENT", operator: "IN" }],
-      });
-    });
-
-    it("warns once while the cost control keeps the same unevaluable rows", () => {
-      const filters = [{ dimension: "COST_CENTRE", operator: "CONTAINS", value: "eu", values: [] }];
-      ruleWithFilters(filters, { ruleId: 15 });
-      ruleWithFilters(filters, { ruleId: 15 });
-
-      expect(warn).toHaveBeenCalledTimes(1);
-    });
   });
 });

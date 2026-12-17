@@ -1,4 +1,5 @@
 import { stripReveniumServicePrefix } from "../base-url.js";
+import { resolveConfig } from "../config/call-config.js";
 import { getConfig, getLogger } from "../config/manager.js";
 import {
   DEFAULT_REVENIUM_BASE_URL,
@@ -9,16 +10,24 @@ import {
   HTTP_TOO_MANY_REQUESTS,
   RETRY_CONFIG,
 } from "../constants.js";
-import { executeWithEnforcementCircuitBreaker } from "../resilience/circuit-breaker.js";
-import { EnforcementRequestRejectedError } from "../resilience/error-handler.js";
-import { isRequestRejection, parseRetryAfter } from "../resilience/retry.js";
 import {
+  executeWithEnforcementCircuitBreaker,
+  forgetEnforcementCircuitBreaker,
+  resetEnforcementCircuitBreakers,
+} from "../resilience/circuit-breaker.js";
+import { EnforcementRequestRejectedError, getErrorMessage } from "../resilience/error-handler.js";
+import { isRequestRejection, parseRetryAfter } from "../resilience/retry.js";
+import type { ReveniumConfig } from "../types/index.js";
+import {
+  CachedEnforcementSnapshot,
   EnforcementGroupEntry,
   EnforcementRule,
   EnforcementSnapshot,
   emptyEnforcementSnapshot,
+  getSnapshot,
   setRules,
   clearCache,
+  forgetRules,
   getRules,
   getRulesAgeMs,
   isFreshRuleAge,
@@ -28,19 +37,60 @@ import { normalizeIdentityKey } from "./identity.js";
 import { clearMeteringBlocks, liftBlocksNotReportedBy } from "./metering-blocks.js";
 import { resolvePollIntervalMs } from "./poll-interval.js";
 
-let pollTimer: ReturnType<typeof setTimeout> | null = null;
+interface RuleScope {
+  key: string;
+  rulesUrl: string;
+  reveniumApiKey: string;
+}
+
+interface ScopePoller {
+  scope: RuleScope;
+  timer: ReturnType<typeof setTimeout> | undefined;
+  backoffDelayMs: number | null;
+  initialLoad: Promise<void>;
+  latestLoad: Promise<void>;
+  lastUsedAt: number;
+  reportedUnevaluableFilters: ReadonlySet<string>;
+}
+
+const pollers = new Map<string, ScopePoller>();
 let polling = false;
 let warnedMissingTeamId = false;
-let backoffDelayMs: number | null = null;
 let pollIntervalMs: number = ENFORCEMENT_CONFIG.DEFAULT_POLL_INTERVAL;
-let reportedUnevaluableFilters: ReadonlySet<string> = new Set();
-let initialLoad: Promise<void> = Promise.resolve();
 
 const MAX_RULE_AGE_SECONDS = ENFORCEMENT_CONFIG.MAX_RULE_AGE / 1000;
+const IDLE_SCOPE_RETIREMENT_MS = ENFORCEMENT_CONFIG.MAX_RULE_AGE;
+
+export const MISSING_TEAM_ID_HINT = `Set ${ENV_VARS.TEAM_ID} or pass reveniumTeamId (teamId on fal.ai) in config. ${ENV_VARS.TEAM_ID} is not read when reveniumApiKey differs from ${ENV_VARS.REVENIUM_API_KEY}.`;
 
 export function buildEnforcementRulesUrl(baseUrl: string, reveniumTeamId: string): string {
   const host = stripReveniumServicePrefix(baseUrl);
   return `${host}${API_ENDPOINTS.ENFORCEMENT_RULES}/${encodeURIComponent(reveniumTeamId)}`;
+}
+
+export function resolveEnforcementBaseUrl(config: ReveniumConfig): string {
+  return config.reveniumEnforcementBaseUrl || config.reveniumBaseUrl || DEFAULT_REVENIUM_BASE_URL;
+}
+
+export function ruleScopeOf(config: ReveniumConfig | null): RuleScope | null {
+  if (!config?.reveniumTeamId) return null;
+
+  const rulesUrl = buildEnforcementRulesUrl(
+    resolveEnforcementBaseUrl(config),
+    config.reveniumTeamId,
+  );
+  return {
+    key: JSON.stringify([rulesUrl, config.reveniumApiKey]),
+    rulesUrl,
+    reveniumApiKey: config.reveniumApiKey,
+  };
+}
+
+export function enforcementRequestHeaders(apiKey: string): Record<string, string> {
+  return {
+    Accept: "application/json",
+    "x-api-key": apiKey,
+  };
 }
 
 const ACTIONS: ReadonlySet<string> = new Set(["BLOCK", "THROTTLE", "WARN_ONLY"]);
@@ -122,20 +172,28 @@ function unevaluableFilterKey(
 
 // The poller runs every 30s, so a rule keeps its warning to the poll that first
 // saw it and is reported again only once its unevaluable rows change.
-function reportUnevaluableFilters(rule: EnforcementRule, reported: Set<string>): void {
-  const resolvedByDepartmentBlocks = rule.departmentId !== undefined && rule.groupBy === undefined;
-  const unevaluable = unevaluableFilters(rule.filters, resolvedByDepartmentBlocks);
-  if (unevaluable.length === 0) return;
+function reportUnevaluableFilters(
+  rules: readonly EnforcementRule[],
+  previouslyReported: ReadonlySet<string>,
+): ReadonlySet<string> {
+  const reported = new Set<string>();
+  for (const rule of rules) {
+    const resolvedByDepartmentBlocks =
+      rule.departmentId !== undefined && rule.groupBy === undefined;
+    const unevaluable = unevaluableFilters(rule.filters, resolvedByDepartmentBlocks);
+    if (unevaluable.length === 0) continue;
 
-  const filters = unevaluable.map(({ dimension, operator }) => ({ dimension, operator }));
-  const key = unevaluableFilterKey(rule.ruleId, filters);
-  reported.add(key);
-  if (reportedUnevaluableFilters.has(key)) return;
+    const filters = unevaluable.map(({ dimension, operator }) => ({ dimension, operator }));
+    const key = unevaluableFilterKey(rule.ruleId, filters);
+    reported.add(key);
+    if (previouslyReported.has(key)) continue;
 
-  getLogger().warn(
-    "Cost control carries filters this SDK cannot evaluate; it blocks nobody client-side and stays enforced server-side",
-    { ruleId: rule.ruleId, filters },
-  );
+    getLogger().warn(
+      "Cost control carries filters this SDK cannot evaluate; it blocks nobody client-side and stays enforced server-side",
+      { ruleId: rule.ruleId, filters },
+    );
+  }
+  return reported;
 }
 
 function parseNormalizedNumberMap(
@@ -168,7 +226,6 @@ export function parseEnforcementRulesResponse(data: unknown): EnforcementSnapsho
       : [];
 
   const parsed: EnforcementRule[] = [];
-  const reported = new Set<string>();
   for (const item of raw) {
     if (!item || typeof item !== "object") continue;
     const s = item as Record<string, unknown>;
@@ -208,11 +265,8 @@ export function parseEnforcementRulesResponse(data: unknown): EnforcementSnapsho
       groupBreakdown: parseGroupBreakdown(s.groupBreakdown),
     };
 
-    reportUnevaluableFilters(rule, reported);
     parsed.push(rule);
   }
-
-  reportedUnevaluableFilters = reported;
 
   return {
     rules: parsed,
@@ -229,12 +283,100 @@ export function parseEnforcementRulesResponse(data: unknown): EnforcementSnapsho
   };
 }
 
+function warnMissingTeamIdOnce(): void {
+  if (warnedMissingTeamId) return;
+  warnedMissingTeamId = true;
+  getLogger().warn(
+    `No team id configured, so cost controls are off and provider calls pass through. ${MISSING_TEAM_ID_HINT}`,
+  );
+}
+
+function scopeToPoll(config: ReveniumConfig): RuleScope | null {
+  const scope = ruleScopeOf(config);
+  if (!scope) warnMissingTeamIdOnce();
+  return scope;
+}
+
+function isActive(poller: ScopePoller): boolean {
+  return pollers.get(poller.scope.key) === poller;
+}
+
+function loadRules(poller: ScopePoller): Promise<void> {
+  poller.latestLoad = poller.latestLoad.then(() =>
+    fetchRules(poller).catch((error: unknown) => reportFetchFailure(poller.scope.key, error)),
+  );
+  return poller.latestLoad;
+}
+
+function isProcessScope(scope: RuleScope): boolean {
+  return ruleScopeOf(getConfig())?.key === scope.key;
+}
+
+function isIdle(poller: ScopePoller): boolean {
+  return performance.now() - poller.lastUsedAt > IDLE_SCOPE_RETIREMENT_MS;
+}
+
+function retire(poller: ScopePoller): void {
+  pollers.delete(poller.scope.key);
+  forgetRules(poller.scope.key);
+  forgetEnforcementCircuitBreaker(poller.scope.key);
+}
+
+function continuePolling(poller: ScopePoller): void {
+  if (!isActive(poller)) return;
+
+  if (isIdle(poller) && !isProcessScope(poller.scope)) {
+    retire(poller);
+    return;
+  }
+  scheduleNextPoll(poller);
+}
+
+async function loadThenSchedule(poller: ScopePoller): Promise<void> {
+  try {
+    await loadRules(poller);
+  } finally {
+    continuePolling(poller);
+  }
+}
+
+function registerScope(scope: RuleScope): ScopePoller {
+  const poller: ScopePoller = {
+    scope,
+    timer: undefined,
+    backoffDelayMs: null,
+    initialLoad: Promise.resolve(),
+    latestLoad: Promise.resolve(),
+    lastUsedAt: performance.now(),
+    reportedUnevaluableFilters: new Set(),
+  };
+  pollers.set(scope.key, poller);
+  poller.initialLoad = loadThenSchedule(poller);
+  return poller;
+}
+
+function loadScopeOf(config: ReveniumConfig | null): void {
+  if (!config) {
+    getLogger().debug("No config available, skipping enforcement rules fetch");
+    return;
+  }
+
+  const scope = scopeToPoll(config);
+  if (!scope) return;
+
+  const poller = pollers.get(scope.key);
+  if (poller) {
+    poller.initialLoad = loadRules(poller);
+    return;
+  }
+  registerScope(scope);
+}
+
 export function startEnforcementPolling(): void {
   const logger = getLogger();
 
-  initialLoad = fetchRules().catch(reportFetchFailure);
-
   if (polling) {
+    loadScopeOf(getConfig());
     logger.debug(
       "Enforcement polling already running; cost controls refetched for the current config",
     );
@@ -243,12 +385,7 @@ export function startEnforcementPolling(): void {
 
   polling = true;
   pollIntervalMs = resolvePollIntervalMs(process.env[ENV_VARS.ENFORCEMENT_POLL_INTERVAL], logger);
-
-  initialLoad.finally(() => {
-    if (polling) {
-      scheduleNextPoll();
-    }
-  });
+  loadScopeOf(getConfig());
 
   logger.debug("Enforcement polling started", {
     intervalMs: pollIntervalMs,
@@ -260,76 +397,86 @@ export function stopEnforcementPolling(): void {
   if (!polling) return;
 
   polling = false;
-  if (pollTimer) {
-    clearTimeout(pollTimer);
-    pollTimer = null;
+  for (const poller of pollers.values()) {
+    clearTimeout(poller.timer);
   }
+  pollers.clear();
   clearCache();
-  initialLoad = Promise.resolve();
+  resetEnforcementCircuitBreakers();
   warnedMissingTeamId = false;
-  backoffDelayMs = null;
-  reportedUnevaluableFilters = new Set();
   getLogger().debug("Enforcement polling stopped");
 }
 
-export function isPolling(): boolean {
-  return polling;
+function useScope(scope: RuleScope): ScopePoller {
+  const poller = pollers.get(scope.key) ?? registerScope(scope);
+  poller.lastUsedAt = performance.now();
+  return poller;
 }
 
 export function waitForInitialRules(): Promise<void> {
-  return initialLoad;
+  if (!polling) return Promise.resolve();
+
+  const config = resolveConfig();
+  const scope = config && scopeToPoll(config);
+  if (!scope) return Promise.resolve();
+
+  return useScope(scope).initialLoad;
 }
 
-function scheduleNextPoll(): void {
-  const jitter = pollIntervalMs * ENFORCEMENT_CONFIG.POLL_JITTER_RATIO * (Math.random() * 2 - 1);
-  const delay = backoffDelayMs ?? pollIntervalMs + jitter;
-  backoffDelayMs = null;
+export function rulesSnapshotForCall(): CachedEnforcementSnapshot {
+  const scope = ruleScopeOf(resolveConfig());
+  if (scope && polling) useScope(scope);
+  return getSnapshot(scope?.key ?? null);
+}
 
-  pollTimer = setTimeout(() => {
-    fetchRules()
-      .catch(reportFetchFailure)
-      .finally(() => {
-        if (polling) {
-          scheduleNextPoll();
-        }
-      });
+function scheduleNextPoll(poller: ScopePoller): void {
+  const jitter = pollIntervalMs * ENFORCEMENT_CONFIG.POLL_JITTER_RATIO * (Math.random() * 2 - 1);
+  const delay = poller.backoffDelayMs ?? pollIntervalMs + jitter;
+  poller.backoffDelayMs = null;
+
+  poller.timer = setTimeout(() => {
+    loadThenSchedule(poller).catch((error: unknown) =>
+      getLogger().error("Enforcement rules poll failed", { error: getErrorMessage(error) }),
+    );
   }, delay);
 
   // Allow the process to exit even if the timer is running
-  if (pollTimer && typeof pollTimer === "object" && "unref" in pollTimer) {
-    pollTimer.unref();
+  if (poller.timer && typeof poller.timer === "object" && "unref" in poller.timer) {
+    poller.timer.unref();
   }
 }
 
 function applySnapshot(
-  reveniumApiKey: string,
+  poller: ScopePoller,
   snapshot: EnforcementSnapshot,
   fetchStartedAt: number,
 ): void {
-  setRules(snapshot);
-  liftBlocksNotReportedBy(reveniumApiKey, snapshot, fetchStartedAt);
+  if (!isActive(poller)) return;
+
+  setRules(poller.scope.key, snapshot);
+  liftBlocksNotReportedBy(poller.scope.reveniumApiKey, snapshot, fetchStartedAt);
 }
 
-function reportFetchFailure(error: unknown): void {
-  getLogger().warn(`Enforcement rules fetch failed; ${describeCacheImpact()}.`, {
+function reportFetchFailure(scopeKey: string, error: unknown): void {
+  getLogger().warn(`Enforcement rules fetch failed; ${describeCacheImpact(scopeKey)}.`, {
     error: error instanceof Error ? error.message : String(error),
   });
 }
 
-function describeCacheImpact(): string {
-  const ageMs = getRulesAgeMs();
+function describeCacheImpact(scopeKey: string): string {
+  const ageMs = getRulesAgeMs(scopeKey);
   if (ageMs === null) return "cost controls are not loaded and provider calls pass through";
 
   const refreshed = `the cost controls refreshed ${Math.ceil(ageMs / 1000)} s ago`;
   if (!isFreshRuleAge(ageMs)) {
     return `${refreshed} are older than ${MAX_RULE_AGE_SECONDS} s and no longer applied, so provider calls pass through`;
   }
-  return getRules().length > 0
+  return getRules(scopeKey).length > 0
     ? `${refreshed} remain in use until they are ${MAX_RULE_AGE_SECONDS} s old`
     : `${refreshed} hold no rules, so provider calls pass through`;
 }
 
-function reportRejectedRequest(error: EnforcementRequestRejectedError): void {
+function reportRejectedRequest(scopeKey: string, error: EnforcementRequestRejectedError): void {
   const context = {
     url: error.url,
     status: error.status,
@@ -338,69 +485,48 @@ function reportRejectedRequest(error: EnforcementRequestRejectedError): void {
 
   if (error.status === HTTP_TOO_MANY_REQUESTS) {
     getLogger().warn(
-      `Enforcement rules endpoint is rate limiting the SDK; ${describeCacheImpact()}. Polling backs off until the limit clears.`,
+      `Enforcement rules endpoint is rate limiting the SDK; ${describeCacheImpact(scopeKey)}. Polling backs off until the limit clears.`,
       context,
     );
     return;
   }
 
   getLogger().warn(
-    `Enforcement rules endpoint rejected the request; ${describeCacheImpact()}. Set ${ENV_VARS.ENFORCEMENT_BASE_URL} to the Revenium host serving the enforcement API, and verify ${ENV_VARS.TEAM_ID} and ${ENV_VARS.REVENIUM_API_KEY}.`,
+    `Enforcement rules endpoint rejected the request; ${describeCacheImpact(scopeKey)}. Set ${ENV_VARS.ENFORCEMENT_BASE_URL} to the Revenium host serving the enforcement API, and verify the API key and team id of the organization in the url: ${ENV_VARS.REVENIUM_API_KEY} and ${ENV_VARS.TEAM_ID}, or reveniumApiKey and reveniumTeamId (teamId on fal.ai) in config.`,
     context,
   );
 }
 
-function applyBackoff(retryAfterSeconds: number | undefined): void {
+function applyBackoff(poller: ScopePoller, retryAfterSeconds: number | undefined): void {
   const cappedSeconds = Math.min(
     retryAfterSeconds ?? RETRY_CONFIG.MAX_RETRY_AFTER_SECONDS,
     RETRY_CONFIG.MAX_RETRY_AFTER_SECONDS,
   );
-  backoffDelayMs = Math.max(cappedSeconds * 1000, pollIntervalMs);
+  poller.backoffDelayMs = Math.max(cappedSeconds * 1000, pollIntervalMs);
 }
 
-async function fetchRules(): Promise<void> {
-  const config = getConfig();
+async function fetchRules(poller: ScopePoller): Promise<void> {
+  const { scope } = poller;
+  const url = scope.rulesUrl;
   const logger = getLogger();
-
-  if (!config) {
-    logger.debug("No config available, skipping enforcement rules fetch");
-    return;
-  }
-
-  if (!config.reveniumTeamId) {
-    if (!warnedMissingTeamId) {
-      warnedMissingTeamId = true;
-      logger.warn(
-        `No team id configured, so cost controls are off and provider calls pass through. Set ${ENV_VARS.TEAM_ID} or pass reveniumTeamId (teamId on fal.ai) in config.`,
-      );
-    }
-    return;
-  }
-
-  const enforcementBase =
-    config.reveniumEnforcementBaseUrl || config.reveniumBaseUrl || DEFAULT_REVENIUM_BASE_URL;
-  const url = buildEnforcementRulesUrl(enforcementBase, config.reveniumTeamId);
 
   logger.debug("Fetching enforcement rules", { url });
 
   const controller = new AbortController();
   const timeout = setTimeout(() => controller.abort(), DEFAULT_CONFIG.API_TIMEOUT);
-  backoffDelayMs = null;
+  poller.backoffDelayMs = null;
 
   try {
-    await executeWithEnforcementCircuitBreaker(async () => {
+    await executeWithEnforcementCircuitBreaker(scope.key, async () => {
       const fetchStartedAt = performance.now();
       const response = await fetch(url, {
         method: "GET",
-        headers: {
-          Accept: "application/json",
-          "x-api-key": config.reveniumApiKey,
-        },
+        headers: enforcementRequestHeaders(scope.reveniumApiKey),
         signal: controller.signal,
       });
 
       if (response.status === 204) {
-        applySnapshot(config.reveniumApiKey, emptyEnforcementSnapshot(), fetchStartedAt);
+        applySnapshot(poller, emptyEnforcementSnapshot(), fetchStartedAt);
         logger.debug("Enforcement rules: no rules configured (204)");
         return;
       }
@@ -420,16 +546,20 @@ async function fetchRules(): Promise<void> {
 
       const data: unknown = await response.json();
       const snapshot = parseEnforcementRulesResponse(data);
-      applySnapshot(config.reveniumApiKey, snapshot, fetchStartedAt);
+      poller.reportedUnevaluableFilters = reportUnevaluableFilters(
+        snapshot.rules,
+        poller.reportedUnevaluableFilters,
+      );
+      applySnapshot(poller, snapshot, fetchStartedAt);
       logger.debug("Enforcement rules updated", { ruleCount: snapshot.rules.length });
     });
   } catch (error) {
     if (!(error instanceof EnforcementRequestRejectedError)) throw error;
 
     if (error.status === HTTP_TOO_MANY_REQUESTS) {
-      applyBackoff(error.retryAfterSeconds);
+      applyBackoff(poller, error.retryAfterSeconds);
     }
-    reportRejectedRequest(error);
+    reportRejectedRequest(scope.key, error);
   } finally {
     clearTimeout(timeout);
   }

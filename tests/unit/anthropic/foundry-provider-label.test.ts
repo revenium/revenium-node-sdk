@@ -24,6 +24,22 @@ describe("messages.create", () => {
 
     expect(body).toMatchObject({ provider, modelSource: "ANTHROPIC" });
   });
+
+  it("resolves withResponse on a Foundry client and meters it as Foundry exactly once", async () => {
+    const bodies = installRoutingFetch(jsonResponse);
+    const client = harness.createClient(FOUNDRY_BASE_URL);
+
+    const { data, response } = await client.messages.create(REQUEST as never).withResponse();
+
+    expect(data.id).toBe("msg_01");
+    expect(response.status).toBe(200);
+    expect(await waitForMetering(bodies)).toMatchObject({
+      provider: "Foundry",
+      modelSource: "ANTHROPIC",
+    });
+    await settle();
+    expect(bodies).toHaveLength(1);
+  });
 });
 
 describe("messages.create with stream", () => {
@@ -94,7 +110,7 @@ describe("trackUsageAsync without a resolved provider", () => {
 });
 
 describe("payload parity", () => {
-  it("differs from a direct call only by provider", async () => {
+  it("differs from a direct call only by provider and model host", async () => {
     jest.useFakeTimers({
       doNotFake: ["setImmediate", "nextTick", "queueMicrotask"],
       now: new Date("2026-01-01T00:00:00.000Z"),
@@ -109,9 +125,10 @@ describe("payload parity", () => {
       ).body;
 
       expect(foundryTransactionId).not.toEqual(directTransactionId);
-      expect(differingKeys(foundryBody, directBody)).toEqual(["provider"]);
-      expect(foundryBody.provider).toBe("Foundry");
+      expect(differingKeys(foundryBody, directBody)).toEqual(["modelHost", "provider"]);
+      expect(foundryBody).toMatchObject({ provider: "Foundry", modelHost: "foundry" });
       expect(directBody.provider).toBe("Anthropic");
+      expect(directBody).not.toHaveProperty("modelHost");
     } finally {
       jest.useRealTimers();
     }

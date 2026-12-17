@@ -1,13 +1,17 @@
+import { randomUUID } from "crypto";
 import type { InQueueQueueStatus, QueueClient, Result } from "@fal-ai/client";
 import { runWithCallConfig } from "../_core/config/call-config.js";
 import { enforceCostControls } from "../_core/enforcement/evaluator.js";
-import { resolveAgenticJobFields } from "../_core/metadata/metadata-builder.js";
+import {
+  mergeAgenticJobFields,
+  mergeCollectedMetadata,
+} from "../_core/metadata/metadata-builder.js";
 import type { MeteredRequestLedger } from "../_core/metering/metered-request-ledger.js";
 import type { ReveniumConfig } from "../_core/types/index.js";
 import { withConfigDefaults } from "./config.js";
 import {
   buildFalEnforcementScope,
-  retainBilledInput,
+  retainMeteredInput,
   trackFalResult,
   type FalResultCall,
 } from "./tracking.js";
@@ -48,24 +52,22 @@ interface MeteredQueueDependencies {
 }
 
 function snapshotSubmitMetadata(usageMetadata?: FalUsageMetadata): FalUsageMetadata {
-  return { ...resolveAgenticJobFields(usageMetadata), ...structuredClone(usageMetadata) };
+  return mergeAgenticJobFields(structuredClone(usageMetadata));
 }
 
-export function meterQueuedResult(
-  ledger: FalJobLedger,
-  call: FalResultCall & { requestId: string },
-): void {
-  const { requestId, usageMetadata } = call;
-  if (!ledger.claim(requestId)) return;
+export function meterQueuedResult(ledger: FalJobLedger, call: FalResultCall): void {
+  const ledgerKey = call.requestId || randomUUID();
+  if (!ledger.claim(ledgerKey)) return;
 
   trackFalResult({
     ...call,
+    queued: true,
     usageMetadata: {
-      ...usageMetadata,
-      idempotencyKey: usageMetadata?.idempotencyKey ?? `fal-${requestId}`,
+      ...call.usageMetadata,
+      idempotencyKey: call.usageMetadata?.idempotencyKey ?? `fal-${ledgerKey}`,
     },
-    onDelivered: () => ledger.forgetContext(requestId),
-    onDeliveryFailure: () => ledger.release(requestId),
+    onDelivered: () => ledger.forgetContext(ledgerKey),
+    onDeliveryFailure: () => ledger.release(ledgerKey),
   });
 }
 
@@ -80,7 +82,7 @@ export function createMeteredQueue(
         const metadata = withConfigDefaults(falConfig, usageMetadata);
         await enforceCostControls(buildFalEnforcementScope(endpointId, options.input, metadata));
         const submitted = {
-          input: retainBilledInput(options.input),
+          input: retainMeteredInput(options.input),
           metadata: snapshotSubmitMetadata(usageMetadata),
           submittedAt: Date.now(),
         };
@@ -97,7 +99,10 @@ export function createMeteredQueue(
 
         const { requestId } = queueOptions;
         const pending = ledger.contextFor(requestId);
-        const metadata = withConfigDefaults(falConfig, { ...pending?.metadata, ...usageMetadata });
+        const metadata = withConfigDefaults(
+          falConfig,
+          mergeCollectedMetadata(pending?.metadata, usageMetadata),
+        );
         const input = billedInput ?? pending?.input ?? {};
         meterQueuedResult(ledger, {
           endpointId,

@@ -23,6 +23,7 @@ const baseMetrics = {
 beforeEach(async () => {
   jest.resetModules();
   process.env.AWS_REGION = "us-east-1";
+  delete process.env.REVENIUM_CREDENTIAL_ALIAS;
 
   const manager = await import("../../../src/_core/config/manager");
   const tracking = await import("../../../src/litellm/tracking");
@@ -42,6 +43,7 @@ beforeEach(async () => {
 afterEach(() => {
   global.fetch = originalFetch;
   delete process.env.AWS_REGION;
+  delete process.env.REVENIUM_CREDENTIAL_ALIAS;
   resetConfig();
   jest.restoreAllMocks();
 });
@@ -315,6 +317,100 @@ describe("sendReveniumMetrics skill attribution", () => {
   });
 });
 
+describe("sendReveniumMetrics call outcome fields", () => {
+  it("sends the caller's billing skip, error code and error reason", async () => {
+    const mockFetch = createMockFetch();
+    global.fetch = mockFetch;
+
+    await sendReveniumMetrics({
+      ...baseMetrics,
+      usageMetadata: {
+        billingSkipped: true,
+        skipReason: "QUOTA_EXCEEDED",
+        errorCode: 429,
+        errorReason: "x".repeat(300),
+      },
+    });
+
+    const body = JSON.parse(mockFetch.mock.calls[0][1].body);
+    expect(body).toMatchObject({
+      billingSkipped: true,
+      skipReason: "QUOTA_EXCEEDED",
+      errorCode: 429,
+      errorReason: "x".repeat(255),
+    });
+  });
+
+  it("drops an invalid skip reason with a warning and still sends the record", async () => {
+    const mockFetch = createMockFetch();
+    global.fetch = mockFetch;
+    const warn = jest.spyOn(console, "warn").mockImplementation(() => undefined);
+
+    await sendReveniumMetrics({
+      ...baseMetrics,
+      usageMetadata: { skipReason: "quota" as never, billingSkipped: true },
+    });
+
+    const body = JSON.parse(mockFetch.mock.calls[0][1].body);
+    expect(body).toMatchObject({ billingSkipped: true, inputTokenCount: 100 });
+    expect(body).not.toHaveProperty("skipReason");
+    expect(warn).toHaveBeenCalledWith(expect.stringContaining("skipReason"), {
+      field: "skipReason",
+    });
+  });
+});
+
+describe("sendReveniumMetrics multi-agent fields", () => {
+  it("sends the multi-agent fields set in usageMetadata", async () => {
+    const mockFetch = createMockFetch();
+    global.fetch = mockFetch;
+
+    await sendReveniumMetrics({
+      ...baseMetrics,
+      usageMetadata: {
+        squadId: "research-squad",
+        squadName: "Research Squad",
+        squadRole: "planner",
+        agentVersion: "2.1.238",
+      },
+    });
+
+    const body = JSON.parse(mockFetch.mock.calls[0][1].body);
+    expect(body).toMatchObject({
+      squadId: "research-squad",
+      squadName: "Research Squad",
+      squadRole: "planner",
+      agentVersion: "2.1.238",
+    });
+  });
+
+  it("drops an over-long squadName and agentVersion with a warning and still sends the record", async () => {
+    const mockFetch = createMockFetch();
+    global.fetch = mockFetch;
+    const warn = jest.spyOn(console, "warn").mockImplementation(() => undefined);
+
+    await sendReveniumMetrics({
+      ...baseMetrics,
+      usageMetadata: {
+        squadId: "research-squad",
+        squadName: "s".repeat(257),
+        agentVersion: "v".repeat(65),
+      },
+    });
+
+    const body = JSON.parse(mockFetch.mock.calls[0][1].body);
+    expect(body).toMatchObject({ squadId: "research-squad", inputTokenCount: 100 });
+    expect(body).not.toHaveProperty("squadName");
+    expect(body).not.toHaveProperty("agentVersion");
+    expect(warn).toHaveBeenCalledWith(expect.stringContaining("squadName"), {
+      field: "squadName",
+    });
+    expect(warn).toHaveBeenCalledWith(expect.stringContaining("agentVersion"), {
+      field: "agentVersion",
+    });
+  });
+});
+
 describe("sendReveniumMetrics stop reason", () => {
   async function meteredStopReason(finishReason: string): Promise<string> {
     const mockFetch = createMockFetch();
@@ -392,6 +488,40 @@ describe("extractMetadataFromHeaders skill headers", () => {
     expect(body).toHaveProperty("skillName", "quarterly-report");
     expect(body).toHaveProperty("skillInvocationTrigger", "user-slash");
     expect(body).not.toHaveProperty("skillKind");
+  });
+});
+
+describe("extractMetadataFromHeaders multi-agent headers", () => {
+  it("extracts the squad and agent version headers", () => {
+    const metadata = extractMetadataFromHeaders({
+      "x-revenium-squad-id": "research-squad",
+      "x-revenium-squad-name": "Research Squad",
+      "x-revenium-squad-role": "planner",
+      "x-revenium-agent-version": "2.1.238",
+    });
+
+    expect(metadata).toMatchObject({
+      squadId: "research-squad",
+      squadName: "Research Squad",
+      squadRole: "planner",
+      agentVersion: "2.1.238",
+    });
+  });
+
+  it("sends a header-supplied squad id on the metering body and omits the unset fields", async () => {
+    const mockFetch = createMockFetch();
+    global.fetch = mockFetch;
+
+    await sendReveniumMetrics({
+      ...baseMetrics,
+      usageMetadata: extractMetadataFromHeaders({ "x-revenium-squad-id": "research-squad" }),
+    });
+
+    const body = JSON.parse(mockFetch.mock.calls[0][1].body);
+    expect(body).toHaveProperty("squadId", "research-squad");
+    expect(body).not.toHaveProperty("squadName");
+    expect(body).not.toHaveProperty("squadRole");
+    expect(body).not.toHaveProperty("agentVersion");
   });
 });
 
@@ -483,19 +613,47 @@ describe("sendReveniumMetrics subscriber attribution", () => {
     expect(body.subscriber).toEqual({ email: "user42@example.com" });
   });
 
-  it("emits no subscriber from a credential name with no value", async () => {
+  it("names the credential from a credential name with no value, over the credential alias", async () => {
+    process.env.REVENIUM_CREDENTIAL_ALIAS = "env-alias";
+    const { buildLiteLLMEnforcementCriteria } = await import("../../../src/litellm/tracking");
     const mockFetch = createMockFetch();
     global.fetch = mockFetch;
-
-    await sendReveniumMetrics({
-      ...baseMetrics,
-      usageMetadata: extractMetadataFromHeaders({
-        "x-revenium-subscriber-credential-name": "api-key",
-      }),
+    const usageMetadata = extractMetadataFromHeaders({
+      "x-revenium-subscriber-credential-name": "team-a",
+      "x-revenium-credential-alias": "gw-key",
     });
 
+    await sendReveniumMetrics({ ...baseMetrics, usageMetadata });
+
     const body = JSON.parse(mockFetch.mock.calls[0][1].body);
-    expect(body).not.toHaveProperty("subscriber");
+    expect(body.subscriber).toEqual({ credential: { name: "team-a" } });
+    expect(buildLiteLLMEnforcementCriteria(usageMetadata, baseMetrics.model).credential).toBe(
+      "team-a",
+    );
+  });
+
+  it("keeps a structured credential over a flat credential name with no value", async () => {
+    const { buildLiteLLMEnforcementCriteria } = await import("../../../src/litellm/tracking");
+    const mockFetch = createMockFetch();
+    global.fetch = mockFetch;
+    const structured = { subscriber: { credential: { name: "team-a", value: "key-a" } } };
+    const nameOnly = { ...structured, subscriberCredentialName: "gateway" };
+    const nameAndValue = { ...nameOnly, subscriberCredential: "key-g" };
+
+    await sendReveniumMetrics({ ...baseMetrics, usageMetadata: nameOnly });
+    await sendReveniumMetrics({ ...baseMetrics, usageMetadata: nameAndValue });
+
+    const [nameOnlyBody, nameAndValueBody] = mockFetch.mock.calls.map(([, init]) =>
+      JSON.parse(init.body),
+    );
+    expect(nameOnlyBody.subscriber).toEqual({ credential: { name: "team-a", value: "key-a" } });
+    expect(buildLiteLLMEnforcementCriteria(nameOnly, baseMetrics.model).credential).toBe("team-a");
+    expect(nameAndValueBody.subscriber).toEqual({
+      credential: { name: "gateway", value: "key-g" },
+    });
+    expect(buildLiteLLMEnforcementCriteria(nameAndValue, baseMetrics.model).credential).toBe(
+      "gateway",
+    );
   });
 
   it("merges flat subscriber fields onto a structured subscriber", async () => {
@@ -541,7 +699,7 @@ describe("sendReveniumMetrics subscriber attribution", () => {
     expect(body.subscriber).not.toHaveProperty("credential");
   });
 
-  it("omits credential when only its name is present", async () => {
+  it("keeps a credential name with no value next to the subscriber id", async () => {
     const mockFetch = createMockFetch();
     global.fetch = mockFetch;
 
@@ -554,7 +712,7 @@ describe("sendReveniumMetrics subscriber attribution", () => {
     });
 
     const body = JSON.parse(mockFetch.mock.calls[0][1].body);
-    expect(body.subscriber).toEqual({ id: "user-42" });
+    expect(body.subscriber).toEqual({ id: "user-42", credential: { name: "api-key" } });
   });
 
   it("emits no subscriber when no identity is supplied", async () => {
@@ -581,6 +739,46 @@ describe("sendReveniumMetrics subscriber attribution", () => {
 
     const body = JSON.parse(mockFetch.mock.calls[0][1].body);
     expect(body.subscriber).toEqual({ email: "nested@example.com" });
+  });
+
+  it("names the subscriber credential from the credential alias header", async () => {
+    const mockFetch = createMockFetch();
+    global.fetch = mockFetch;
+
+    await sendReveniumMetrics({
+      ...baseMetrics,
+      usageMetadata: extractMetadataFromHeaders({ "x-revenium-credential-alias": "gw-key" }),
+    });
+    await sendReveniumMetrics({
+      ...baseMetrics,
+      usageMetadata: extractMetadataFromHeaders({
+        "x-revenium-credential-alias": "gw-key",
+        "x-revenium-subscriber-email": "user42@example.com",
+      }),
+    });
+
+    const aliasBody = JSON.parse(mockFetch.mock.calls[0][1].body);
+    const emailBody = JSON.parse(mockFetch.mock.calls[1][1].body);
+    expect(aliasBody.subscriber).toEqual({ credential: { name: "gw-key" } });
+    expect(aliasBody).not.toHaveProperty("credentialAlias");
+    expect(emailBody.subscriber).toEqual({ email: "user42@example.com" });
+  });
+
+  it("lets an empty credential alias header override the environment alias", async () => {
+    process.env.REVENIUM_CREDENTIAL_ALIAS = "env-alias";
+    const mockFetch = createMockFetch();
+    global.fetch = mockFetch;
+
+    await sendReveniumMetrics({
+      ...baseMetrics,
+      usageMetadata: extractMetadataFromHeaders({ "x-revenium-credential-alias": "" }),
+    });
+    await sendReveniumMetrics({ ...baseMetrics, usageMetadata: extractMetadataFromHeaders({}) });
+
+    const emptyHeaderBody = JSON.parse(mockFetch.mock.calls[0][1].body);
+    const noHeaderBody = JSON.parse(mockFetch.mock.calls[1][1].body);
+    expect(emptyHeaderBody).not.toHaveProperty("subscriber");
+    expect(noHeaderBody.subscriber).toEqual({ credential: { name: "env-alias" } });
   });
 });
 
@@ -765,4 +963,194 @@ describe("sendReveniumMetrics job and ticket attribution", () => {
       subscriber: { id: "user-42" },
     });
   });
+});
+
+describe("buildLiteLLMEnforcementCriteria job type", () => {
+  it("reads the job type the LiteLLM record carries, keeping it when a rejected job id has no fallback", async () => {
+    const mockFetch = createMockFetch();
+    global.fetch = mockFetch;
+    const { buildLiteLLMEnforcementCriteria } = await import("../../../src/litellm/tracking");
+    const accepted = { agenticJobId: "run-42", agenticJobType: "batch" };
+    const rejected = { agenticJobId: "run/42", agenticJobType: "batch" };
+
+    await sendReveniumMetrics({ ...baseMetrics, usageMetadata: accepted });
+    await sendReveniumMetrics({ ...baseMetrics, usageMetadata: rejected });
+
+    const acceptedBody = JSON.parse(mockFetch.mock.calls[0][1].body);
+    const rejectedBody = JSON.parse(mockFetch.mock.calls[1][1].body);
+    expect(acceptedBody.agenticJobType).toBe("batch");
+    expect(buildLiteLLMEnforcementCriteria(accepted, baseMetrics.model).agenticJobType).toBe(
+      "batch",
+    );
+    expect(rejectedBody).not.toHaveProperty("agenticJobId");
+    expect(rejectedBody.agenticJobType).toBe("batch");
+    expect(buildLiteLLMEnforcementCriteria(rejected, baseMetrics.model).agenticJobType).toBe(
+      "batch",
+    );
+  });
+});
+
+describe("sendReveniumMetrics call fields", () => {
+  const callFields = {
+    ...baseMetrics,
+    model: "vertex_ai/gemini-2.5-flash",
+    request: { model: "vertex_ai/gemini-2.5-flash", messages: [], temperature: 0.2 },
+    systemFingerprint: "fp_call",
+  };
+
+  async function sentBody(metrics: Parameters<typeof sendReveniumMetrics>[0]) {
+    const mockFetch = createMockFetch();
+    global.fetch = mockFetch;
+    await sendReveniumMetrics(metrics);
+    return JSON.parse(mockFetch.mock.calls[0][1].body);
+  }
+
+  it("sends the call temperature, fingerprint and the Vertex model host", async () => {
+    expect(await sentBody(callFields)).toMatchObject({
+      temperature: 0.2,
+      systemFingerprint: "fp_call",
+      modelHost: "vertex",
+    });
+  });
+
+  it("lets the caller's usage metadata win over every value read from the call", async () => {
+    const body = await sentBody({
+      ...callFields,
+      usageMetadata: {
+        temperature: 0,
+        systemFingerprint: "fp_caller",
+        modelHost: "self_hosted",
+        inferenceGeo: "eu",
+        mediationLatency: 12,
+      },
+    });
+
+    expect(body).toMatchObject({
+      temperature: 0,
+      systemFingerprint: "fp_caller",
+      modelHost: "self_hosted",
+      inferenceGeo: "eu",
+      mediationLatency: 12,
+    });
+  });
+
+  it.each([
+    ["bedrock/anthropic.claude-3-5-sonnet", "bedrock"],
+    ["azure/gpt-4o", "azure"],
+    ["azure_ai/claude-sonnet-4-5", "foundry"],
+  ])("sends the model host of the %s prefix", async (model, modelHost) => {
+    expect(await sentBody({ ...baseMetrics, model })).toMatchObject({ modelHost });
+  });
+
+  it("drops a caller inference geography the backend would reject and keeps the call fields", async () => {
+    const body = await sentBody({ ...callFields, usageMetadata: { inferenceGeo: "US East" } });
+
+    expect(body).toMatchObject({
+      temperature: 0.2,
+      systemFingerprint: "fp_call",
+      modelHost: "vertex",
+    });
+    expect(body).not.toHaveProperty("inferenceGeo");
+  });
+
+  it("sends the request temperature and no model host for a model without a cloud host prefix", async () => {
+    const body = await sentBody({
+      ...baseMetrics,
+      request: { model: baseMetrics.model, messages: [], temperature: 0.1 },
+    });
+
+    expect(body.temperature).toBe(0.1);
+    expect(body).not.toHaveProperty("modelHost");
+  });
+
+  it("sends the tier the request asked for and the tier the call was served at", async () => {
+    const body = await sentBody({
+      ...callFields,
+      request: { ...callFields.request, service_tier: "priority" },
+      actualServiceTier: "default",
+    });
+
+    expect(body).toMatchObject({ requestedServiceTier: "priority", actualServiceTier: "default" });
+  });
+
+  it("lets the caller's usage metadata tiers win over the tiers read from the call", async () => {
+    const body = await sentBody({
+      ...callFields,
+      request: { ...callFields.request, service_tier: "auto" },
+      actualServiceTier: "default",
+      usageMetadata: { requestedServiceTier: "flex", actualServiceTier: "priority" },
+    });
+
+    expect(body).toMatchObject({ requestedServiceTier: "flex", actualServiceTier: "priority" });
+  });
+
+  it.each([[""], [null]])(
+    "keeps the tiers read from the call when usage metadata sets them to %p",
+    async (tier) => {
+      const body = await sentBody({
+        ...callFields,
+        request: { ...callFields.request, service_tier: "auto" },
+        actualServiceTier: "default",
+        usageMetadata: { requestedServiceTier: tier as never, actualServiceTier: tier as never },
+      });
+
+      expect(body).toMatchObject({ requestedServiceTier: "auto", actualServiceTier: "default" });
+    },
+  );
+
+  it("sends no requested tier when the request sets it to null and keeps the served tier", async () => {
+    const body = await sentBody({
+      ...callFields,
+      request: { ...callFields.request, service_tier: null },
+      actualServiceTier: "flex",
+    });
+
+    expect(body.actualServiceTier).toBe("flex");
+    expect(body).not.toHaveProperty("requestedServiceTier");
+  });
+});
+
+describe("buildLiteLLMEnforcementCriteria provider", () => {
+  const providerIs = (value: string) => [
+    { dimension: "PROVIDER", operator: "IS", value, values: [] },
+  ];
+
+  it.each([
+    ["gemini/gemini-2.5-flash", "Google", true],
+    ["vertex_ai/gemini-2.5-flash", "Google", true],
+    ["azure/gpt-4o", "Azure", true],
+    ["mistral-large-latest", "Mistral", true],
+    ["mistral-large-latest", "Together AI", false],
+    ["bedrock/anthropic.claude-3-5-sonnet-20241022-v2:0", "AWS", true],
+    ["bedrock/anthropic.claude-3-5-sonnet-20241022-v2:0", "Anthropic", false],
+  ])("a PROVIDER IS rule on %s with %s covers it: %s", async (model, provider, covered) => {
+    const { buildLiteLLMEnforcementCriteria } = await import("../../../src/litellm/tracking");
+    const { ruleCovers } = await import("../../../src/_core/enforcement/filters");
+
+    expect(
+      ruleCovers(providerIs(provider), buildLiteLLMEnforcementCriteria(undefined, model)),
+    ).toBe(covered);
+  });
+
+  it.each([
+    ["gemini/gemini-2.5-flash", "Google", "GOOGLE"],
+    ["vertex_ai/gemini-2.5-flash", "Google", "GOOGLE_VERTEX_AI"],
+    ["azure/gpt-4o", "Azure", "AZURE"],
+    ["mistral-large-latest", "Mistral", "MISTRAL"],
+    ["bedrock/anthropic.claude-3-5-sonnet-20241022-v2:0", "AWS", "ANTHROPIC"],
+  ])(
+    "records %s with the provider %s the enforcement gate resolves and source %s",
+    async (model, provider, source) => {
+      const mockFetch = createMockFetch();
+      global.fetch = mockFetch;
+      const { buildLiteLLMEnforcementCriteria } = await import("../../../src/litellm/tracking");
+
+      await sendReveniumMetrics({ ...baseMetrics, model });
+
+      const body = JSON.parse(mockFetch.mock.calls[0][1].body);
+      expect(body.provider).toBe(provider);
+      expect(body.modelSource).toBe(source);
+      expect(buildLiteLLMEnforcementCriteria(undefined, model).provider).toBe(body.provider);
+    },
+  );
 });

@@ -25,7 +25,7 @@ When using this middleware:
 
 1. **API Keys**: Never commit API keys to version control
 2. **Environment Variables**: Store sensitive configuration in `.env.local` or `.env` in the directory your process is started from. The middleware reads those two files with a built-in parser, requiring no third-party install, and never reads a `.env` from a parent directory. Real environment variables always take precedence over file values
-3. **Prompt Capture**: Off by default. When enabled via `REVENIUM_CAPTURE_PROMPTS=true`, automatic PII sanitization is applied
+3. **Prompt Capture**: Off by default. When enabled via `REVENIUM_CAPTURE_PROMPTS=true`, known API key and credential formats are masked; other personal data, such as email addresses or phone numbers, is sent as written
 4. **Network Security**: All connections use HTTPS
 5. **Updates**: Keep the package updated to the latest version
 
@@ -39,7 +39,7 @@ This middleware sends the following metering data to the Revenium API:
 - Stop reason
 - For media providers (fal.ai): media type, dimensions, duration
 
-No conversation content is transmitted unless prompt capture is explicitly enabled. When enabled, PII is automatically sanitized before transmission.
+No conversation content is transmitted unless prompt capture is explicitly enabled. When enabled, known API key and credential formats are masked before transmission; the rest of the captured text, including any personal data it contains, is sent as written.
 
 ## Additional Resources
 

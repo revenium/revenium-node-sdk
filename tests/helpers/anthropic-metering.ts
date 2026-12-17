@@ -8,6 +8,8 @@ import {
   waitForMetering,
   type MeteringBody,
 } from "./fixtures";
+import type { ReveniumConfig } from "../../src/_core/types/index";
+import type { AnthropicTrackingData } from "../../src/anthropic/middleware";
 
 export const DIRECT_BASE_URL = "https://api.anthropic.com";
 export const MODEL = "claude-3-5-sonnet-20241022";
@@ -28,21 +30,50 @@ const MESSAGE_RESPONSE = {
   usage: { input_tokens: 10, output_tokens: 5 },
 };
 
-const SSE_EVENTS = [
-  {
-    type: "message_start",
-    message: { ...MESSAGE_RESPONSE, content: [], stop_reason: null },
-  },
-  { type: "content_block_start", index: 0, content_block: { type: "text", text: "" } },
-  { type: "content_block_delta", index: 0, delta: { type: "text_delta", text: "Hello" } },
-  { type: "content_block_stop", index: 0 },
-  {
-    type: "message_delta",
-    delta: { stop_reason: "end_turn", stop_sequence: null },
-    usage: { output_tokens: 5 },
-  },
-  { type: "message_stop" },
-];
+type MessageUsage = Record<string, unknown>;
+
+export function createAnthropicTrackingData(
+  overrides: Partial<AnthropicTrackingData> = {},
+): AnthropicTrackingData {
+  return {
+    requestId: "req-anthropic-manual",
+    model: MODEL,
+    inputTokens: 10,
+    outputTokens: 5,
+    duration: 100,
+    isStreamed: false,
+    requestTime: new Date(),
+    responseTime: new Date(),
+    ...overrides,
+  };
+}
+
+export async function useReveniumConfig(overrides: Partial<ReveniumConfig> = {}): Promise<void> {
+  const { setConfig } = await import("../../src/_core/config/manager");
+  setConfig(createReveniumConfig({ reveniumBaseUrl: REVENIUM_BASE_URL, ...overrides }));
+}
+
+function messageWithUsage(usage: MessageUsage) {
+  return { ...MESSAGE_RESPONSE, usage: { ...MESSAGE_RESPONSE.usage, ...usage } };
+}
+
+function sseEventsFor(message: typeof MESSAGE_RESPONSE) {
+  return [
+    {
+      type: "message_start",
+      message: { ...message, content: [], stop_reason: null },
+    },
+    { type: "content_block_start", index: 0, content_block: { type: "text", text: "" } },
+    { type: "content_block_delta", index: 0, delta: { type: "text_delta", text: "Hello" } },
+    { type: "content_block_stop", index: 0 },
+    {
+      type: "message_delta",
+      delta: { stop_reason: "end_turn", stop_sequence: null },
+      usage: { output_tokens: 5 },
+    },
+    { type: "message_stop" },
+  ];
+}
 
 type AnthropicModule = typeof import("@anthropic-ai/sdk").default;
 type AnthropicClient = InstanceType<AnthropicModule>;
@@ -52,18 +83,30 @@ export interface MeteringResult {
   bodies: MeteringBody[];
 }
 
+function sseResponseFor(message: typeof MESSAGE_RESPONSE): Response {
+  const body = sseEventsFor(message)
+    .map((event) => `event: ${event.type}\ndata: ${JSON.stringify(event)}\n\n`)
+    .join("");
+  return new Response(body, {
+    status: 200,
+    headers: { "content-type": "text/event-stream" },
+  });
+}
+
 export function jsonResponse(): Response {
   return createJsonResponse(MESSAGE_RESPONSE);
 }
 
 export function sseResponse(): Response {
-  const body = SSE_EVENTS.map(
-    (event) => `event: ${event.type}\ndata: ${JSON.stringify(event)}\n\n`,
-  ).join("");
-  return new Response(body, {
-    status: 200,
-    headers: { "content-type": "text/event-stream" },
-  });
+  return sseResponseFor(MESSAGE_RESPONSE);
+}
+
+export function jsonResponseWithUsage(usage: MessageUsage): () => Response {
+  return () => createJsonResponse(messageWithUsage(usage));
+}
+
+export function sseResponseWithUsage(usage: MessageUsage): () => Response {
+  return () => sseResponseFor(messageWithUsage(usage));
 }
 
 export function differingKeys(left: MeteringBody, right: MeteringBody): string[] {

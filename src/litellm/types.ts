@@ -63,6 +63,7 @@ export interface LiteLLMChatCompletionRequest {
       };
   seed?: number;
   user?: string;
+  service_tier?: string | null;
 }
 
 export interface ResponseMessage {
@@ -115,6 +116,7 @@ export interface LiteLLMChatCompletionResponse {
   choices: ResponseChoice[];
   usage?: TokenUsage;
   system_fingerprint?: string;
+  service_tier?: string | null;
 }
 
 export interface LiteLLMEmbeddingRequest {
@@ -172,6 +174,7 @@ export interface LiteLLMUsageMetadata extends UsageMetadata {
 
 export interface LiteLLMConfig {
   reveniumMeteringApiKey: string;
+  reveniumWriteApiKey?: string;
   reveniumMeteringBaseUrl: string;
   litellmProxyUrl: string;
   litellmApiKey?: string;
@@ -183,6 +186,7 @@ export interface LiteLLMConfig {
   maxRetries?: number;
   printSummary?: boolean | "human" | "json";
   teamId?: string;
+  agentVersion?: string;
   capturePrompts?: boolean;
   maxPromptSize?: number;
   bufferMaxSize?: number;

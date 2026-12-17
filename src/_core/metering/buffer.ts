@@ -316,3 +316,15 @@ export function shouldBufferError(error: unknown): boolean {
 
   return false;
 }
+
+const errorsBufferedForRetry = new WeakSet<Error>();
+
+export function bufferForRetry(error: unknown, entry: BufferEntry): void {
+  if (!(error instanceof Error) || !shouldBufferError(error)) return;
+  getMeteringBuffer().push(entry);
+  errorsBufferedForRetry.add(error);
+}
+
+export function isBufferedForRetry(error: unknown): boolean {
+  return error instanceof Error && errorsBufferedForRetry.has(error);
+}

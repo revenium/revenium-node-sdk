@@ -1,6 +1,6 @@
 {
   "name": "@revenium/middleware",
-  "version": "2.2.0",
+  "version": "2.3.0",
   "description": "Unified Revenium middleware for AI provider usage tracking - OpenAI, Anthropic, Google, Perplexity, LiteLLM, fal.ai",
   "main": "dist/cjs/index.js",
   "module": "dist/esm/index.js",
@@ -192,6 +192,7 @@
   "peerDependencies": {
     "@anthropic-ai/bedrock-sdk": "*",
     "@anthropic-ai/foundry-sdk": "*",
+    "@anthropic-ai/google-cloud-sdk": "*",
     "@anthropic-ai/sdk": ">=0.24.0",
     "@anthropic-ai/vertex-sdk": "*",
     "@fal-ai/client": ">=1.0.0",
@@ -207,6 +208,9 @@
       "optional": true
     },
     "@anthropic-ai/foundry-sdk": {
+      "optional": true
+    },
+    "@anthropic-ai/google-cloud-sdk": {
       "optional": true
     },
     "@anthropic-ai/sdk": {

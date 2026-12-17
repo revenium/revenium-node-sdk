@@ -8,7 +8,7 @@ import { executeWithMeteringCircuitBreaker } from "../resilience/circuit-breaker
 import { withRetry, HttpError, parseRetryAfter } from "../resilience/retry.js";
 import { withMeteringTimeout } from "../resilience/request-timeout.js";
 import { getErrorMessage } from "../resilience/error-handler.js";
-import { getMeteringBuffer, shouldBufferError } from "./buffer.js";
+import { bufferForRetry } from "./buffer.js";
 import type { EnforcementCriteria } from "../enforcement/evaluator.js";
 import { applyMeteringReply } from "../enforcement/metering-blocks.js";
 
@@ -109,9 +109,7 @@ export async function sendToRevenium(
     if (enforcementScope)
       applyMeteringReply(config.reveniumApiKey, enforcementScope, sentAt, reply);
   } catch (error) {
-    if (shouldBufferError(error)) {
-      getMeteringBuffer().push({ url, headers, body: serializedBody, createdAt: Date.now() });
-    }
+    bufferForRetry(error, { url, headers, body: serializedBody, createdAt: Date.now() });
     throw error;
   }
 }

@@ -1,4 +1,6 @@
+import { PROVIDER_LABELS } from "../_core/constants.js";
 import { AzureConfig } from "./azure-config.js";
+import { MODEL_HOSTS, type ModelHost } from "../_core/metering/provider-call-fields.js";
 
 export enum Provider {
   OPENAI = "OPENAI",
@@ -33,14 +35,18 @@ export function detectProviderFromConfig(config: OpenAIProviderConfig): Provider
   };
 }
 
-export function getProviderMetadata(providerInfo: ProviderInfo): {
+export function getProviderMetadata(providerInfo?: ProviderInfo): {
   provider: string;
   modelSource: string;
 } {
-  if (providerInfo.isAzure) {
-    return { provider: "Azure", modelSource: "AZURE_OPENAI" };
+  if (providerInfo?.isAzure) {
+    return { provider: PROVIDER_LABELS.AZURE, modelSource: "AZURE_OPENAI" };
   }
-  return { provider: "OpenAI", modelSource: "OPENAI" };
+  return { provider: PROVIDER_LABELS.OPENAI, modelSource: "OPENAI" };
+}
+
+export function modelHostForOpenAI(providerInfo?: ProviderInfo): ModelHost | undefined {
+  return providerInfo?.isAzure ? MODEL_HOSTS.AZURE_OPENAI : undefined;
 }
 
 export function hasAzureConfig(): boolean {

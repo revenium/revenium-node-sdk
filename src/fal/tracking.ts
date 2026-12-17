@@ -8,7 +8,6 @@ import {
 import {
   getEnvironment,
   getRegion,
-  getCredentialAlias,
   getTraceType,
   getTraceName,
   getParentTransactionId,
@@ -25,6 +24,7 @@ import {
   toMeteringBillingUnit,
   type AudioOperationSubtype,
 } from "../_core/metering/operation-subtype.js";
+import { buildAudioFields } from "../_core/metering/payload-builder.js";
 import { printUsageSummary } from "../_core/prompt/summary-printer.js";
 import type { ReveniumPayload } from "../_core/types/index.js";
 import {
@@ -37,7 +37,17 @@ import {
   resolveTranscriptDurationSeconds,
   resolveVideoDurationSeconds,
 } from "./duration.js";
-import { detectMediaType } from "./media-type-detector.js";
+import { detectImageSubtype, detectMediaType, detectVideoSubtype } from "./media-type-detector.js";
+import {
+  buildFalPromptFields,
+  readCapturableAudioLink,
+  readCapturableImageLinks,
+  readCapturableVideoLink,
+  readChatOutput,
+  readInputText,
+  readOutputImages,
+  readVideoUrl,
+} from "./prompt-capture.js";
 import type {
   FalTrackingData,
   FalUsageMetadata,
@@ -52,7 +62,7 @@ const PROVIDER = "fal_ai";
 const MODEL_SOURCE = "FAL_AI";
 const DIMENSIONS_PATTERN = /^\d+x\d+$/;
 const UNKNOWN_RESOLUTION = "unknown";
-const BILLED_INPUT_KEYS = [
+const METERED_INPUT_KEYS = [
   "model",
   "num_images",
   "image_size",
@@ -61,6 +71,9 @@ const BILLED_INPUT_KEYS = [
   "text",
   "prompt",
   "input",
+  "language",
+  "voice",
+  "sample_rate",
   ...DURATION_KEYS,
 ] as const;
 
@@ -81,9 +94,9 @@ export function buildFalEnforcementScope(
   return buildEnforcementCriteria(metadata, extractModelName(endpointId, input), PROVIDER);
 }
 
-export function retainBilledInput(input: Record<string, unknown> = {}): Record<string, unknown> {
+export function retainMeteredInput(input: Record<string, unknown> = {}): Record<string, unknown> {
   return Object.fromEntries(
-    BILLED_INPUT_KEYS.filter((key) => input[key] !== undefined).map((key) => [key, input[key]]),
+    METERED_INPUT_KEYS.filter((key) => input[key] !== undefined).map((key) => [key, input[key]]),
   );
 }
 
@@ -115,7 +128,6 @@ function buildCommonFields(
     isStreamed: data.isStreamed,
     ...metadataFields,
     environment: metadata?.environment || getEnvironment() || undefined,
-    credentialAlias: metadata?.credentialAlias || getCredentialAlias() || undefined,
     traceType: metadata?.traceType || getTraceType() || undefined,
     traceName: metadata?.traceName || getTraceName() || undefined,
     parentTransactionId: metadata?.parentTransactionId || getParentTransactionId() || undefined,
@@ -149,7 +161,7 @@ function resolveImageResolution(firstImage: unknown, imageSize: unknown): string
 
 function buildImageTrackingPayload(data: FalTrackingData): ReveniumPayload {
   const result = data.result as FalImageResult;
-  const images = result?.images || [];
+  const images = readOutputImages(result);
   const requestedCount = (data.input?.num_images as number) ?? 1;
   const imageSize = data.input?.image_size;
   const resolution = resolveImageResolution(images[0], imageSize);
@@ -168,8 +180,9 @@ function buildImageTrackingPayload(data: FalTrackingData): ReveniumPayload {
     ...buildCommonFields(
       data,
       data.usageMetadata,
-      subtypeFor(data, IMAGE_OPERATION_SUBTYPES, "generation"),
+      subtypeFor(data, IMAGE_OPERATION_SUBTYPES, detectImageSubtype(data.endpointId)),
     ),
+    ...buildFalPromptFields(data, readCapturableImageLinks(result)),
     inputTokenCount: null,
     outputTokenCount: null,
     totalTokenCount: null,
@@ -193,18 +206,22 @@ function buildVideoTrackingPayload(data: FalTrackingData): ReveniumPayload {
 
   if (videoDuration !== undefined) attributes.video_duration_seconds = videoDuration;
   if (aspectRatio) attributes.aspect_ratio = aspectRatio;
-  if (result?.video?.url || result?.file_url) attributes.has_output = true;
+  if (readVideoUrl(result)) attributes.has_output = true;
 
   return {
     ...buildCommonFields(
       data,
       data.usageMetadata,
-      subtypeFor(data, VIDEO_OPERATION_SUBTYPES, "generation"),
+      subtypeFor(data, VIDEO_OPERATION_SUBTYPES, detectVideoSubtype(data.endpointId)),
     ),
+    ...buildFalPromptFields(data, readCapturableVideoLink(result)),
     inputTokenCount: null,
     outputTokenCount: null,
     totalTokenCount: null,
     durationSeconds: videoDuration,
+    requestedDurationSeconds: readStatedDurationSeconds(data.input),
+    videoJobId: data.requestId || undefined,
+    asyncOperation: data.queued,
     resolution,
     attributes,
   };
@@ -248,12 +265,7 @@ function buildAudioTrackingPayload(data: FalTrackingData): ReveniumPayload {
   let durationSeconds: number | undefined;
   let characterCount: number | undefined;
 
-  const inputText =
-    (data.input?.text as string) ||
-    (data.input?.prompt as string) ||
-    (data.input?.input as string) ||
-    "";
-  const inputCharacterCount = inputText.length;
+  const inputCharacterCount = readInputText(data.input)?.length ?? 0;
   const audioDurationSeconds = resolveAudioDurationSeconds(data, result, subtype);
   const billingUnit = resolveAudioBillingUnit(subtype, inputCharacterCount, audioDurationSeconds);
 
@@ -267,12 +279,18 @@ function buildAudioTrackingPayload(data: FalTrackingData): ReveniumPayload {
 
   return {
     ...buildCommonFields(data, data.usageMetadata, subtype),
+    ...buildFalPromptFields(data, readCapturableAudioLink(result)),
     inputTokenCount: null,
     outputTokenCount: null,
     totalTokenCount: null,
     billingUnit: toMeteringBillingUnit(billingUnit),
     durationSeconds,
     characterCount,
+    ...buildAudioFields(subtype, {
+      language: data.input?.language ?? result?.inferred_languages?.[0],
+      voice: data.input?.voice,
+      sampleRate: data.input?.sample_rate,
+    }),
     attributes,
   };
 }
@@ -284,6 +302,7 @@ function buildChatTrackingPayload(data: FalTrackingData): ReveniumPayload {
   return {
     ...buildCommonFields(data, data.usageMetadata),
     ...resolvePromptContextFields(data.usageMetadata),
+    ...buildFalPromptFields(data, readChatOutput(result)),
     inputTokenCount: usage?.prompt_tokens ?? null,
     outputTokenCount: usage?.completion_tokens ?? null,
     totalTokenCount: usage?.total_tokens ?? null,

@@ -2,19 +2,27 @@ import { randomUUID } from "crypto";
 import { ToolEventPayload } from "../types/tool-metering.js";
 import { getLogger } from "../config/manager.js";
 import { resolveConfig } from "../config/call-config.js";
+import { loadConfigFromEnv } from "../config/loader.js";
 import { buildReveniumUrl } from "../metering/url-builder.js";
-import { DEFAULT_REVENIUM_BASE_URL, API_ENDPOINTS, DEFAULT_CONFIG } from "../constants.js";
+import {
+  DEFAULT_REVENIUM_BASE_URL,
+  API_ENDPOINTS,
+  DEFAULT_CONFIG,
+  ENV_VARS,
+} from "../constants.js";
 import { executeWithMeteringCircuitBreaker } from "../resilience/circuit-breaker.js";
 import { withRetry, HttpError, parseRetryAfter } from "../resilience/retry.js";
 import { withMeteringTimeout } from "../resilience/request-timeout.js";
 import { getMeteringBuffer, shouldBufferError } from "../metering/buffer.js";
 
 export async function sendToolEvent(payload: ToolEventPayload): Promise<void> {
-  const config = resolveConfig();
+  const config = resolveConfig() ?? loadConfigFromEnv();
   const logger = getLogger();
 
   if (!config) {
-    logger.warn("Revenium configuration not found, skipping tool event tracking");
+    logger.warn(
+      `Revenium API key is not configured, skipping tool event tracking: set ${ENV_VARS.REVENIUM_API_KEY} or call Initialize() with reveniumApiKey`,
+    );
     return;
   }
 

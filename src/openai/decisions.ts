@@ -1,7 +1,6 @@
 import OpenAI from "openai";
 import { randomUUID } from "crypto";
 import { Config, UsageMetadata } from "../_core/types/index.js";
-import { getLogger } from "../_core/config/manager.js";
 import { runProviderCall } from "../_core/metering/metering-context.js";
 import { runWithCallConfig } from "../_core/config/call-config.js";
 import { isCostLimitRefusal } from "../_core/resilience/error-handler.js";
@@ -12,22 +11,12 @@ import {
   MIDDLEWARE_SOURCE,
   enforcementScopeFor,
   extractResponsesUsage,
+  readRequestFields,
   toInputMessages,
   trackFailedCall,
   trackUsageAsync,
+  type ResponsesUsage,
 } from "./middleware.js";
-
-function inputWithoutCacheWrite(inputTokens: number, cacheWriteTokens?: number): number {
-  if (!cacheWriteTokens || cacheWriteTokens <= 0) return inputTokens;
-  if (cacheWriteTokens > inputTokens) {
-    getLogger().warn(
-      "OpenAI Decisions cache-write tokens exceed input tokens, metering input unchanged",
-      { inputTokens, cacheWriteTokens },
-    );
-    return inputTokens;
-  }
-  return inputTokens - cacheWriteTokens;
-}
 
 type DecisionCreateParams = Record<string, unknown> & { model: string; input: unknown };
 
@@ -57,13 +46,7 @@ type DecisionAnswer =
 interface DecisionResult {
   answers: DecisionAnswer[];
   model?: string;
-  usage?: {
-    input_tokens?: number;
-    output_tokens?: number;
-    total_tokens?: number;
-    input_tokens_details?: { cached_tokens?: number; cache_write_tokens?: number };
-    output_tokens_details?: { reasoning_tokens?: number };
-  };
+  usage?: ResponsesUsage;
 }
 
 interface OpenAIClientWithDecisions {
@@ -100,6 +83,7 @@ export class DecisionsInterface {
     const startTime = Date.now();
     const requestId = randomUUID();
     const messages = toInputMessages(params.input);
+    const requestFields = readRequestFields(params);
 
     try {
       const { result: decision, meteredElsewhere } = await runProviderCall(
@@ -110,14 +94,10 @@ export class DecisionsInterface {
 
       if (meteredElsewhere) return decision;
 
-      const usage = extractResponsesUsage(decision);
-      const cacheWriteTokens = decision.usage?.input_tokens_details?.cache_write_tokens;
       trackUsageAsync({
         requestId,
         model: decision.model || params.model,
-        ...usage,
-        promptTokens: inputWithoutCacheWrite(usage.promptTokens, cacheWriteTokens),
-        cacheCreationTokens: cacheWriteTokens,
+        ...extractResponsesUsage(decision),
         duration: Date.now() - startTime,
         finishReason: "stop",
         usageMetadata: metadata,
@@ -125,6 +105,7 @@ export class DecisionsInterface {
         providerInfo: this.providerInfo,
         messages,
         enforcementScope,
+        ...requestFields,
       });
 
       return decision;
@@ -135,11 +116,13 @@ export class DecisionsInterface {
         requestId,
         model: params.model,
         startTime,
+        error,
         usageMetadata: metadata,
         isStreamed: false,
         providerInfo: this.providerInfo,
         messages,
         enforcementScope,
+        ...requestFields,
       });
       throw error;
     }

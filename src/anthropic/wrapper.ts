@@ -11,9 +11,10 @@ import {
   type EnforcementCriteria,
 } from "../_core/enforcement/evaluator.js";
 import { waitForInitialRules } from "../_core/enforcement/engine.js";
-import { getErrorMessage } from "../_core/resilience/error-handler.js";
+import { getErrorMessage, isAbortError } from "../_core/resilience/error-handler.js";
+import { withProviderError } from "../_core/metadata/metadata-builder.js";
 import {
-  trackUsageAsync,
+  trackUsageInBackground,
   extractUsageFromResponse,
   extractUsageFromStream,
   detectVisionContent,
@@ -21,7 +22,7 @@ import {
   AnthropicTrackingData,
   AnthropicUsageCounts,
 } from "./middleware.js";
-import { AnthropicProvider, detectAnthropicProvider } from "./provider-detection.js";
+import { AnthropicRoute, detectAnthropicRoute } from "./provider-detection.js";
 import { instrumentBatchResults } from "./batch-results.js";
 
 type AnthropicConfigExtras = Config & { anthropicApiKey?: string };
@@ -60,7 +61,7 @@ interface AnthropicCallContext {
   requestTime: Date;
   startTime: number;
   requestBody: any;
-  provider: AnthropicProvider;
+  route: AnthropicRoute;
   config: ReveniumConfig | null;
   enforcementScope: EnforcementCriteria;
   pricingTier?: PricingTier;
@@ -149,7 +150,7 @@ function patchMessagesPrototype(messagesPrototype: any): void {
 function patchBetaMessagesPrototype(betaMessagesPrototype: any): boolean {
   if (!betaMessagesPrototype?.create) return false;
 
-  patchPrototype(betaMessagesPrototype, { create: patchedBetaCreateMethod });
+  patchPrototype(betaMessagesPrototype, { create: meteredCreate });
   return true;
 }
 
@@ -166,6 +167,11 @@ function patchBatchesPrototype(batchesPrototype: any, surface: string): void {
   }
 
   patchPrototype(batchesPrototype, { results: patchedBatchResultsMethod });
+}
+
+function patchBatchResults(messagesPrototype: any, betaMessagesPrototype: any): void {
+  patchBatchesPrototype(getBatchesPrototype(messagesPrototype), "batchResults");
+  patchBatchesPrototype(getBatchesPrototype(betaMessagesPrototype), "betaBatchResults");
 }
 
 const PROBE_CREDENTIAL = "revenium-prototype-probe";
@@ -204,6 +210,16 @@ const CLOUD_CLIENTS: CloudClientProbe[] = [
       maxRetries: 0,
     },
   },
+  {
+    packageName: "@anthropic-ai/google-cloud-sdk",
+    exportName: "AnthropicGoogleCloud",
+    offlineOptions: {
+      project: PROBE_CREDENTIAL,
+      workspaceId: PROBE_CREDENTIAL,
+      bearerTokenProvider: async () => PROBE_CREDENTIAL,
+      maxRetries: 0,
+    },
+  },
 ];
 
 function isPackageNotInstalled(error: any, packageName: string): boolean {
@@ -234,10 +250,12 @@ function patchCloudClientPrototypes(
     warnUnmeteredCloudClient(packageName, `${exportName} has no messages resource`);
     return;
   }
-  patchMessagesPrototype(Object.getPrototypeOf(client.messages));
-  if (client.beta?.messages) {
-    patchBetaMessagesPrototype(Object.getPrototypeOf(client.beta.messages));
-  }
+  const messagesPrototype = Object.getPrototypeOf(client.messages);
+  const betaMessagesPrototype =
+    client.beta?.messages && Object.getPrototypeOf(client.beta.messages);
+  patchMessagesPrototype(messagesPrototype);
+  patchBetaMessagesPrototype(betaMessagesPrototype);
+  patchBatchResults(messagesPrototype, betaMessagesPrototype);
 }
 
 async function patchCloudClient(probe: CloudClientProbe): Promise<void> {
@@ -286,8 +304,7 @@ export function patchAnthropic(): void {
     logger.debug("Anthropic beta messages surface unavailable, metering regular messages only");
   }
 
-  patchBatchesPrototype(getBatchesPrototype(messagesPrototype), "batchResults");
-  patchBatchesPrototype(getBatchesPrototype(betaMessagesPrototype), "betaBatchResults");
+  patchBatchResults(messagesPrototype, betaMessagesPrototype);
 
   patchingContext.isPatched = true;
   patchingContext.ready = patchCloudClients();
@@ -315,7 +332,7 @@ export function isAnthropicPatched(): boolean {
 
 function createCallContext(resource: any, params: any): AnthropicCallContext {
   const metadata = params.usageMetadata || {};
-  const provider = detectAnthropicProvider(resource._client?.baseURL);
+  const route = detectAnthropicRoute(resource._client?.baseURL);
   return {
     requestId: randomUUID(),
     requestModel: params.model,
@@ -323,9 +340,9 @@ function createCallContext(resource: any, params: any): AnthropicCallContext {
     requestTime: new Date(),
     startTime: Date.now(),
     requestBody: params,
-    provider,
+    route,
     config: getConfig(),
-    enforcementScope: buildEnforcementCriteria(metadata, params.model, provider),
+    enforcementScope: buildEnforcementCriteria(metadata, params.model, route.provider),
   };
 }
 
@@ -379,14 +396,19 @@ function buildTrackingData(
     hasVisionContent: context.requestBody ? detectVisionContent(context.requestBody) : undefined,
     requestBody: context.requestBody,
     response: details.response,
-    provider: context.provider,
+    provider: context.route.provider,
+    modelHost: context.route.modelHost,
     enforcementScope: context.enforcementScope,
+    temperature: context.requestBody?.temperature,
+    inferenceGeo: usage.inferenceGeo,
+    requestedServiceTier: context.requestBody?.service_tier,
+    actualServiceTier: usage.actualServiceTier,
   };
 }
 
 function trackMessage(response: any, context: AnthropicCallContext): Promise<void> {
   return runWithCallConfig(context.config, () =>
-    trackUsageAsync(
+    trackUsageInBackground(
       buildTrackingData(context, extractUsageFromResponse(response), {
         model: response?.model ?? context.requestModel,
         isStreamed: false,
@@ -401,19 +423,23 @@ function meterMessage(response: any, context: AnthropicCallContext): any {
   return response;
 }
 
+function withProviderFailure(context: AnthropicCallContext, error: unknown): AnthropicCallContext {
+  return { ...context, metadata: withProviderError(context.metadata, error, APIUserAbortError) };
+}
+
 function meterUnstartedRequest(
   context: AnthropicCallContext,
   isStreamed: boolean,
   error: any,
 ): void {
   runWithCallConfig(context.config, () =>
-    trackUsageAsync(
+    trackUsageInBackground(
       buildTrackingData(
-        context,
+        withProviderFailure(context, error),
         {
           inputTokens: 0,
           outputTokens: 0,
-          stopReason: isAbortError(error) ? "cancelled" : "error",
+          stopReason: isAbortError(error, APIUserAbortError) ? "cancelled" : "error",
         },
         { model: context.requestModel, isStreamed, response: undefined },
       ),
@@ -434,7 +460,7 @@ function meterStreamChunks(
   const usage = extractUsageFromStream(chunks);
 
   runWithCallConfig(context.config, () =>
-    trackUsageAsync(
+    trackUsageInBackground(
       buildTrackingData(
         context,
         {
@@ -457,7 +483,7 @@ function meterStreamChunks(
 interface StreamRecorder {
   record(chunk: any): void;
   meter(fallbackStopReason?: string): void;
-  meterError(): void;
+  meterError(error?: unknown): void;
 }
 
 function createStreamRecorder(context: AnthropicCallContext): StreamRecorder {
@@ -466,11 +492,14 @@ function createStreamRecorder(context: AnthropicCallContext): StreamRecorder {
   let resolvedModel: string | undefined;
   let metered = false;
 
-  function finalize(stopReasons: { fallback?: string; forced?: string }): void {
+  function finalize(
+    stopReasons: { fallback?: string; forced?: string },
+    meteredContext = context,
+  ): void {
     if (metered) return;
     metered = true;
 
-    meterStreamChunks(chunks, context, {
+    meterStreamChunks(chunks, meteredContext, {
       model: resolvedModel ?? context.requestModel,
       timeToFirstToken: firstTokenTime ? firstTokenTime - context.startTime : undefined,
       fallbackStopReason: stopReasons.fallback,
@@ -493,18 +522,10 @@ function createStreamRecorder(context: AnthropicCallContext): StreamRecorder {
       finalize({ fallback: fallbackStopReason });
     },
 
-    meterError(): void {
-      finalize({ forced: "error" });
+    meterError(error?: unknown): void {
+      finalize({ forced: "error" }, withProviderFailure(context, error));
     },
   };
-}
-
-function isAbortError(error: any): boolean {
-  return (
-    error instanceof APIUserAbortError ||
-    error?.name === "AbortError" ||
-    error?.constructor?.name === "APIUserAbortError"
-  );
 }
 
 function wasStreamAborted(stream: any): boolean {
@@ -521,35 +542,20 @@ async function* createTrackingStream(stream: any, context: AnthropicCallContext)
     }
     recorder.meter(wasStreamAborted(stream) ? "cancelled" : undefined);
   } catch (error) {
-    if (!isAbortError(error)) recorder.meterError();
+    if (!isAbortError(error, APIUserAbortError)) recorder.meterError(error);
     throw error;
   } finally {
     recorder.meter("cancelled");
   }
 }
 
-async function patchedCreateMethod(
+function patchedCreateMethod(
   this: any,
   originals: OriginalMethods,
   params: any,
   options?: any,
-): Promise<any> {
-  await waitForInitialRules();
-  const context = createCallContext(this, params);
-  enforcePreCallRules(context.enforcementScope);
-  const { usageMetadata: _, ...cleanParams } = params;
-
-  let response: any;
-  try {
-    response = await originals.create.call(this, cleanParams, options);
-  } catch (error) {
-    meterUnstartedRequest(context, !!params.stream, error);
-    throw error;
-  }
-
-  if (!params.stream) return meterMessage(response, context);
-
-  return createTrackingStream(response, context) as any;
+): any {
+  return deferUntilInitialRules(() => meteredCreate.call(this, originals, params, options));
 }
 
 function createMemberForwarder(target: any): (property: string | symbol) => any {
@@ -564,83 +570,144 @@ function createMemberForwarder(target: any): (property: string | symbol) => any 
   };
 }
 
-function instrumentBetaStream(stream: any, context: AnthropicCallContext): any {
+function instrumentStream(
+  stream: any,
+  context: AnthropicCallContext,
+  claimRecord: () => boolean,
+): any {
   const originalIterator = stream.iterator.bind(stream);
 
-  stream.iterator = () =>
-    createTrackingStream(
-      { [Symbol.asyncIterator]: originalIterator, controller: stream.controller },
-      context,
-    );
+  stream.iterator = async function* () {
+    yield* claimRecord()
+      ? createTrackingStream(
+          { [Symbol.asyncIterator]: originalIterator, controller: stream.controller },
+          context,
+        )
+      : originalIterator();
+  };
 
   return stream;
 }
 
-interface BetaMetering {
+interface RecordOwnership {
+  claim(): boolean;
+  recordFailure(error: any): void;
+}
+
+interface CallMetering {
   instrument(value: any): any;
   meterRawResponse(response: Response): Response;
   recordFailure(error: any): void;
+}
+
+async function meterMessageClone(
+  clone: Response,
+  context: AnthropicCallContext,
+  ownership: RecordOwnership,
+): Promise<void> {
+  let message: any;
+  try {
+    message = await clone.json();
+  } catch (error) {
+    ownership.recordFailure(error);
+    return;
+  }
+  if (ownership.claim()) meterMessage(message, context);
+}
+
+async function meterStreamClone(
+  clone: Response,
+  context: AnthropicCallContext,
+  ownership: RecordOwnership,
+): Promise<void> {
+  if (!ownership.claim()) return;
+
+  const events = Stream.fromSSEResponse<any>(clone, new AbortController());
+  for await (const event of createTrackingStream(events, context)) {
+    void event;
+  }
 }
 
 async function meterResponseClone(
   response: Response,
   context: AnthropicCallContext,
   isStreaming: boolean,
+  ownership: RecordOwnership,
 ): Promise<void> {
   try {
-    const clone = response.clone();
-
-    if (!isStreaming) {
-      meterMessage(await clone.json(), context);
-      return;
-    }
-
-    const events = Stream.fromSSEResponse<any>(clone, new AbortController());
-    for await (const event of createTrackingStream(events, context)) {
-      void event;
-    }
+    const meterClone = isStreaming ? meterStreamClone : meterMessageClone;
+    await meterClone(response.clone(), context, ownership);
   } catch (error) {
-    getLogger().warn("Unable to meter Anthropic beta raw response", {
+    getLogger().warn("Unable to meter Anthropic raw response", {
       requestId: context.requestId,
       error: error instanceof Error ? error.message : String(error),
     });
   }
 }
 
-function createBetaMetering(context: AnthropicCallContext, isStreaming: boolean): BetaMetering {
-  let metered = false;
-  let instrumented: any;
+function createRecordOwnership(
+  context: AnthropicCallContext,
+  isStreaming: boolean,
+): RecordOwnership & { readonly claimed: boolean } {
+  let claimed = false;
+
+  const ownership = {
+    get claimed(): boolean {
+      return claimed;
+    },
+    claim(): boolean {
+      if (claimed) return false;
+      claimed = true;
+      return true;
+    },
+    recordFailure(error: any): void {
+      if (ownership.claim()) meterUnstartedRequest(context, isStreaming, error);
+    },
+  };
+
+  return ownership;
+}
+
+function createCallMetering(context: AnthropicCallContext, isStreaming: boolean): CallMetering {
+  const ownership = createRecordOwnership(context, isStreaming);
+  let rawResponseMetered = false;
+  let instrumentedStream: any;
 
   return {
     instrument(value: any): any {
-      if (metered) return instrumented ?? value;
-
-      metered = true;
-      instrumented = isStreaming
-        ? instrumentBetaStream(value, context)
-        : meterMessage(value, context);
-      return instrumented;
+      if (isStreaming) {
+        instrumentedStream ??= instrumentStream(value, context, ownership.claim);
+        return instrumentedStream;
+      }
+      if (ownership.claim()) meterMessage(value, context);
+      return value;
     },
 
     meterRawResponse(response: Response): Response {
-      if (!metered) {
-        metered = true;
-        void meterResponseClone(response, context, isStreaming);
+      if (!ownership.claimed && !rawResponseMetered) {
+        rawResponseMetered = true;
+        void meterResponseClone(response, context, isStreaming, ownership);
       }
       return response;
     },
 
-    recordFailure(error: any): void {
-      if (metered) return;
-
-      metered = true;
-      meterUnstartedRequest(context, isStreaming, error);
-    },
+    recordFailure: ownership.recordFailure,
   };
 }
 
-function instrumentBetaPromise(apiPromise: any, metering: BetaMetering): any {
+interface CallReader {
+  attached: boolean;
+}
+
+function instrumentApiPromise(apiPromise: any, metering: CallMetering, reader: CallReader): any {
   const forwardMember = createMemberForwarder(apiPromise);
+
+  const read =
+    (member: (...args: any[]) => any) =>
+    (...args: any[]): any => {
+      reader.attached = true;
+      return member(...args);
+    };
 
   const rethrowMetered = (error: any): never => {
     metering.recordFailure(error);
@@ -651,43 +718,47 @@ function instrumentBetaPromise(apiPromise: any, metering: BetaMetering): any {
     get(target: any, property: string | symbol) {
       switch (property) {
         case "then":
-          return (onFulfilled?: any, onRejected?: any) =>
+          return read((onFulfilled?: any, onRejected?: any) =>
             target
               .then((value: any) => metering.instrument(value), rethrowMetered)
-              .then(onFulfilled, onRejected);
+              .then(onFulfilled, onRejected),
+          );
         case "catch":
           return (onRejected?: any) => proxy.then(undefined, onRejected);
         case "finally":
           return (onFinally?: any) => proxy.then().finally(onFinally);
         case "asResponse":
-          return () =>
+          return read(() =>
             target
               .asResponse()
-              .then((response: Response) => metering.meterRawResponse(response), rethrowMetered);
+              .then((response: Response) => metering.meterRawResponse(response), rethrowMetered),
+          );
         case "withResponse":
-          return () =>
+          return read(() =>
             target.withResponse().then(
               (result: any) => ({
                 ...result,
                 data: metering.instrument(result.data),
               }),
               rethrowMetered,
-            );
+            ),
+          );
         case "_responseProps":
           if (typeof target._responseProps !== "function") return forwardMember(property);
-          return () =>
+          return read(() =>
             target._responseProps().then((props: any) => {
               if (props?.response) metering.meterRawResponse(props.response);
               return props;
-            }, rethrowMetered);
+            }, rethrowMetered),
+          );
         case "_thenUnwrap":
-          return (transform: any) => {
+          return read((transform: any) => {
             const unwrapped = target._thenUnwrap((value: any, props: any) =>
               transform(metering.instrument(value), props),
             );
             unwrapped.catch((error: any) => metering.recordFailure(error));
             return unwrapped;
-          };
+          });
         default:
           return forwardMember(property);
       }
@@ -697,20 +768,78 @@ function instrumentBetaPromise(apiPromise: any, metering: BetaMetering): any {
   return proxy;
 }
 
-function patchedBetaCreateMethod(
-  this: any,
+function meterWithoutReader(
+  apiPromise: any,
+  metering: CallMetering,
+  isStreaming: boolean,
+  reader: CallReader,
+): void {
+  apiPromise.responsePromise?.then(
+    ({ response }: { response: Response }) => {
+      if (!isStreaming) metering.meterRawResponse(response);
+    },
+    (error: any) => {
+      metering.recordFailure(error);
+      if (!reader.attached) throw error;
+    },
+  );
+}
+
+function startProviderCall(
+  resource: any,
   originals: OriginalMethods,
   params: any,
-  options?: any,
+  options: any,
+  context: AnthropicCallContext,
 ): any {
+  try {
+    return originals.create.call(resource, params, options);
+  } catch (error) {
+    meterUnstartedRequest(context, !!params.stream, error);
+    throw error;
+  }
+}
+
+function meteredCreate(this: any, originals: OriginalMethods, params: any, options?: any): any {
   const context = createCallContext(this, params);
   enforcePreCallRules(context.enforcementScope);
   const { usageMetadata: _, ...cleanParams } = params;
+  const isStreaming = !!params.stream;
+  const apiPromise = startProviderCall(this, originals, cleanParams, options, context);
+  const metering = createCallMetering(context, isStreaming);
+  const reader: CallReader = { attached: false };
 
-  return instrumentBetaPromise(
-    originals.create.call(this, cleanParams, options),
-    createBetaMetering(context, !!params.stream),
-  );
+  meterWithoutReader(apiPromise, metering, isStreaming, reader);
+  return instrumentApiPromise(apiPromise, metering, reader);
+}
+
+function deferUntilInitialRules(startCall: () => any): any {
+  const startedCall = waitForInitialRules().then(() => ({ unflattenedApiPromise: startCall() }));
+  const forwardMember = createMemberForwarder(startedCall);
+
+  const proxy: any = new Proxy(startedCall, {
+    get(_target: any, property: string | symbol) {
+      switch (property) {
+        case "then":
+          return (onFulfilled?: any, onRejected?: any) =>
+            startedCall
+              .then(({ unflattenedApiPromise }) => unflattenedApiPromise)
+              .then(onFulfilled, onRejected);
+        case "catch":
+          return (onRejected?: any) => proxy.then(undefined, onRejected);
+        case "finally":
+          return (onFinally?: any) => proxy.then().finally(onFinally);
+        case "asResponse":
+        case "withResponse":
+          return () =>
+            startedCall.then(({ unflattenedApiPromise }) => unflattenedApiPromise[property]());
+        default:
+          return forwardMember(property);
+      }
+    },
+  });
+
+  return proxy;
 }
 
 async function patchedBatchResultsMethod(
@@ -731,8 +860,21 @@ async function patchedBatchResultsMethod(
   );
 }
 
+function captureEmittedError(stream: any): { error?: unknown } {
+  const captured: { error?: unknown } = {};
+  const emit = stream._emit;
+  if (typeof emit !== "function") return captured;
+
+  stream._emit = (event: string, ...args: unknown[]) => {
+    if (event === "error") captured.error = args[0];
+    return emit.apply(stream, [event, ...args]);
+  };
+  return captured;
+}
+
 function meterStreamHelper(stream: any, context: AnthropicCallContext): void {
   const recorder = createStreamRecorder(context);
+  const streamFailure = captureEmittedError(stream);
 
   stream.on("streamEvent", (event: any) => recorder.record(event));
   stream.on("finalMessage", () => recorder.meter());
@@ -742,7 +884,7 @@ function meterStreamHelper(stream: any, context: AnthropicCallContext): void {
       return;
     }
     if (stream.errored) {
-      recorder.meterError();
+      recorder.meterError(streamFailure.error);
       return;
     }
     recorder.meter();

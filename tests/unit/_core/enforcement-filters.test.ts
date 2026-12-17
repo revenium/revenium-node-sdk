@@ -1,5 +1,9 @@
 import type { EnforcementCriteria } from "../../../src/_core/enforcement/evaluator";
-import { ruleCovers, type EnforcementFilter } from "../../../src/_core/enforcement/filters";
+import {
+  ruleCovers,
+  ruleCoversBeyondDepartment,
+  type EnforcementFilter,
+} from "../../../src/_core/enforcement/filters";
 
 const idOnly: EnforcementCriteria = { subscriberId: "Sub_123" };
 const aliceUpper: EnforcementCriteria = {
@@ -21,6 +25,7 @@ const full: EnforcementCriteria = {
   organizationName: "acme",
   taskType: "summarize",
   credential: "prod-key",
+  agenticJobType: "batch",
 };
 
 function op(dimension: string, operator: string, value?: string): EnforcementFilter {
@@ -128,6 +133,20 @@ describe("ruleCovers", () => {
     ["provider IN ignores case", anyOf("PROVIDER", "OPENAI"), full, true],
     ["provider IS another provider", is("PROVIDER", "AZURE"), full, false],
     ["provider IS, no provider sent", is("PROVIDER", "openai"), {}, false],
+    ["job type IS", is("JOB_TYPE", "batch"), full, true],
+    ["job type IS ignores case", is("JOB_TYPE", "BATCH"), full, true],
+    ["job type IS_NOT another job type", op("JOB_TYPE", "IS_NOT", "nightly"), full, true],
+    ["job type IS_NOT, no job type sent", op("JOB_TYPE", "IS_NOT", "nightly"), {}, true],
+    ["job type IN ignores case", anyOf("JOB_TYPE", "NIGHTLY", "Batch"), full, true],
+    ["job type CONTAINS ignores case", op("JOB_TYPE", "CONTAINS", "AT"), full, true],
+    ["job type STARTS_WITH ignores case", op("JOB_TYPE", "STARTS_WITH", "BA"), full, true],
+    ["job type ENDS_WITH ignores case", op("JOB_TYPE", "ENDS_WITH", "CH"), full, true],
+    [
+      "job type that is not a string counts as no job type",
+      op("JOB_TYPE", "IS_NOT", "1"),
+      { agenticJobType: 1 as unknown as string },
+      true,
+    ],
     ["department filter never matches on the client", is("DEPARTMENT", "173"), full, false],
     ["unknown dimension never matches", is("WORKSPACE", "w1"), full, false],
     ["unknown dimension without a value never matches", op("WORKSPACE", "IS"), full, false],
@@ -153,6 +172,28 @@ describe("ruleCovers", () => {
     expect(ruleCovers(filters, { provider: "OpenAI", model: "gpt-4o" })).toBe(true);
     expect(ruleCovers(filters, { provider: "OpenAI", model: "gpt-4.1-nano" })).toBe(false);
     expect(ruleCovers(filters, { provider: "Azure", model: "gpt-4o" })).toBe(false);
+  });
+
+  it("covers only the job type an IS or IN row names", () => {
+    expect(ruleCovers([is("JOB_TYPE", "batch")], full)).toBe(true);
+    expect(ruleCovers([is("JOB_TYPE", "nightly")], full)).toBe(false);
+    expect(ruleCovers([is("JOB_TYPE", "batch")], {})).toBe(false);
+    expect(ruleCovers([anyOf("JOB_TYPE", "batch")], {})).toBe(false);
+  });
+
+  it("leaves out the job type an IS_NOT row names, ignoring case", () => {
+    const allButBatch = [op("JOB_TYPE", "IS_NOT", "Batch")];
+
+    expect(ruleCovers(allButBatch, { ...full, agenticJobType: "nightly" })).toBe(true);
+    expect(ruleCovers(allButBatch, full)).toBe(false);
+  });
+
+  it("combines a job type row with another row", () => {
+    const filters = [is("JOB_TYPE", "batch"), is("MODEL", "gpt-4.1-nano")];
+
+    expect(ruleCovers(filters, full)).toBe(true);
+    expect(ruleCovers(filters, { ...full, model: "gpt-4o" })).toBe(false);
+    expect(ruleCovers(filters, { ...full, agenticJobType: "nightly" })).toBe(false);
   });
 
   it("covers nothing when one row of an otherwise matching rule is unevaluable", () => {
@@ -181,5 +222,14 @@ describe("ruleCovers", () => {
 
     expect(ruleCovers([is("SUBSCRIBER", "alice@example.com")], criteria)).toBe(false);
     expect(ruleCovers([op("SUBSCRIBER", "IS_NOT", "alice@example.com")], criteria)).toBe(true);
+  });
+});
+
+describe("ruleCoversBeyondDepartment", () => {
+  it("judges a job type row per call on a department block", () => {
+    const filters = [is("DEPARTMENT", "173"), is("JOB_TYPE", "batch")];
+
+    expect(ruleCoversBeyondDepartment(filters, full)).toBe(true);
+    expect(ruleCoversBeyondDepartment(filters, { ...full, agenticJobType: "nightly" })).toBe(false);
   });
 });

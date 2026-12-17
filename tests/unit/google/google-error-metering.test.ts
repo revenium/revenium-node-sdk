@@ -1,4 +1,5 @@
 import type { Logger } from "../../../src/_core/types/index";
+import type { GoogleUsageMetadata, IGoogleVideoResponse } from "../../../src/google/types";
 import {
   createGeminiReply,
   createJsonResponse,
@@ -265,6 +266,9 @@ describe("Google failure metering", () => {
     expect((payload.attributes as Record<string, unknown>).video_duration_seconds).toBe(0);
     expect((payload.attributes as Record<string, unknown>).async_job_id).toBe("operations/op-1");
     expect(payload.errorReason).toContain("safety");
+    expect(payload.videoJobId).toBe("operations/op-1");
+    expect(payload.completionStatus).toBe("FAILED");
+    expect(payload.requestedDurationSeconds).toBe(VIDEO_SECONDS);
   }, 20000);
 
   it("records a Vertex video poll timeout as an error with no billable seconds", async () => {
@@ -294,6 +298,8 @@ describe("Google failure metering", () => {
     expect(payload.durationSeconds).toBe(0);
     expect((payload.attributes as Record<string, unknown>).video_duration_seconds).toBe(0);
     expect(payload.errorReason).toContain("timed out");
+    expect(payload.videoJobId).toBe("operations/op-1");
+    expect(payload.completionStatus).toBe("PARTIAL_TIMEOUT");
   }, 20000);
 
   it("records a Vertex video filtered by responsible AI as an error with no billable seconds", async () => {
@@ -330,7 +336,57 @@ describe("Google failure metering", () => {
     expect(payload.errorReason).toContain("unsafe content");
   }, 20000);
 
-  it("records a non-retryable Vertex video poll failure with its own error reason", async () => {
+  it("records a Vertex video Google refused to start as failed, with the requested length and no job id", async () => {
+    Object.assign(process.env, VERTEX_ENV);
+
+    const meteringFetch = createFetchMock((url) => {
+      if (url.includes(":predictLongRunning")) return failedResponse(400, "invalid duration");
+      return undefined;
+    });
+    global.fetch = meteringFetch;
+
+    const { VertexAIController } = await import("../../../src/google/vertex/index");
+    await expect(
+      new VertexAIController().generateVideo({
+        model: "veo-2.0-generate-001",
+        prompt: "a cat",
+        duration: VIDEO_SECONDS,
+      }),
+    ).rejects.toThrow("invalid duration");
+
+    await waitForMeteringCalls(meteringFetch, 1, VIDEO_URL);
+
+    const payload = readMeteringRequest(meteringFetch, VIDEO_URL);
+    expect(payload.durationSeconds).toBe(0);
+    expect(payload.requestedDurationSeconds).toBe(VIDEO_SECONDS);
+    expect(payload.completionStatus).toBe("FAILED");
+    expect(payload.errorCode).toBe(400);
+    expect(payload).not.toHaveProperty("videoJobId");
+    expect(payload).not.toHaveProperty("asyncOperation");
+  }, 20000);
+
+  it("records the status of a Vertex video Google rate limits before it starts", async () => {
+    Object.assign(process.env, VERTEX_ENV);
+
+    const meteringFetch = createFetchMock((url) =>
+      url.includes(":predictLongRunning") ? failedResponse(429, "quota exceeded") : undefined,
+    );
+    global.fetch = meteringFetch;
+
+    const { VertexAIController } = await import("../../../src/google/vertex/index");
+    await expect(
+      new VertexAIController().generateVideo({ model: "veo-2.0-generate-001", prompt: "a cat" }),
+    ).rejects.toThrow("quota exceeded");
+
+    await waitForMeteringCalls(meteringFetch, 1, VIDEO_URL);
+
+    const payload = readMeteringRequest(meteringFetch, VIDEO_URL);
+    expect(payload).toMatchObject({ stopReason: "ERROR", errorCode: 429 });
+    expect(payload.errorReason).toContain("quota exceeded");
+    expect(payload).not.toHaveProperty("billingSkipped");
+  }, 20000);
+
+  it("records a non-retryable Vertex video poll failure with its own error reason and no completion status", async () => {
     Object.assign(process.env, VERTEX_ENV);
 
     const meteringFetch = createFetchMock((url) => {
@@ -355,20 +411,30 @@ describe("Google failure metering", () => {
     expect(payload.stopReason).toBe("ERROR");
     expect(payload.durationSeconds).toBe(0);
     expect(payload.errorReason).toContain("invalid credentials");
+    expect(payload.errorCode).toBe(401);
+    expect(payload.videoJobId).toBe("operations/op-1");
+    expect(payload).not.toHaveProperty("completionStatus");
   }, 20000);
 
   it.each([
     [
       "extendVideo",
-      { model: "veo-2.0-generate-001", prompt: "a cat", referenceVideo: "video", duration: 8 },
+      {
+        model: "veo-2.0-generate-001",
+        prompt: "a cat",
+        referenceVideo: "video",
+        duration: VIDEO_SECONDS,
+      },
+      VIDEO_SECONDS,
     ],
     [
       "upscaleVideo",
       { model: "veo-2.0-generate-001", referenceVideo: REFERENCE_VIDEO, resolution: "4k" },
+      undefined,
     ],
   ])(
     "records a failed Vertex %s as an error with no billable seconds",
-    async (method, request) => {
+    async (method, request, requestedDurationSeconds) => {
       Object.assign(process.env, VERTEX_ENV);
 
       const meteringFetch = createFetchMock((url) => {
@@ -399,6 +465,9 @@ describe("Google failure metering", () => {
       expect(payload.durationSeconds).toBe(0);
       expect((payload.attributes as Record<string, unknown>).video_duration_seconds).toBe(0);
       expect(payload.errorReason).toContain("safety");
+      expect(payload.requestedDurationSeconds).toBe(requestedDurationSeconds);
+      expect(payload.videoJobId).toBe("operations/op-1");
+      expect(payload.completionStatus).toBe("FAILED");
     },
     20000,
   );
@@ -504,6 +573,7 @@ describe("Google failure metering", () => {
     expect(payload.stopReason).toBe("ERROR");
     expect(payload.modelSource).toBe("GOOGLE_VERTEX_AI");
     expect(payload.errorReason).toContain("404");
+    expect(payload.errorCode).toBe(404);
     expectZeroTokens(payload);
   });
 
@@ -525,28 +595,68 @@ describe("Google failure metering", () => {
     expect((payload.errorReason as string).length).toBe(255);
   });
 
-  it("records a Vertex video returned under response.videos as a successful video", async () => {
+  it.each([
+    ["generateVideo", { model: "veo-3.0-generate-001", prompt: "a cat", duration: VIDEO_SECONDS }],
+    [
+      "extendVideo",
+      {
+        model: "veo-3.0-generate-001",
+        prompt: "a cat",
+        referenceVideo: "video",
+        duration: VIDEO_SECONDS,
+      },
+    ],
+  ])(
+    "records a Vertex %s returned under response.videos as a successful video",
+    async (method, request) => {
+      Object.assign(process.env, VERTEX_ENV);
+
+      const meteringFetch = successfulGoogleFetch();
+      global.fetch = meteringFetch;
+
+      const { VertexAIController } = await import("../../../src/google/vertex/index");
+      const controller = new VertexAIController() as unknown as Record<
+        string,
+        (request: unknown) => Promise<IGoogleVideoResponse>
+      >;
+      const result = await controller[method](request);
+
+      expect(result.response.videos).toEqual([
+        { bytesBase64Encoded: "video", mimeType: "video/mp4" },
+      ]);
+
+      await waitForMeteringCalls(meteringFetch, 1, VIDEO_URL);
+
+      const payload = readMeteringRequest(meteringFetch, VIDEO_URL);
+      expect(payload.stopReason).toBe("END");
+      expect(payload.durationSeconds).toBe(VIDEO_SECONDS);
+      expect(payload.requestedDurationSeconds).toBe(VIDEO_SECONDS);
+      expect(payload.videoJobId).toBe("operations/op-1");
+      expect(payload.asyncOperation).toBe(true);
+      expect(payload.completionStatus).toBe("SUCCESS");
+    },
+    20000,
+  );
+
+  it("keeps the Vertex Veo frame rate in the attributes without sending it as fps", async () => {
     Object.assign(process.env, VERTEX_ENV);
 
     const meteringFetch = successfulGoogleFetch();
     global.fetch = meteringFetch;
 
     const { VertexAIController } = await import("../../../src/google/vertex/index");
-    const result = await new VertexAIController().generateVideo({
+    await new VertexAIController().generateVideo({
       model: "veo-3.0-generate-001",
       prompt: "a cat",
       duration: VIDEO_SECONDS,
+      frameRate: 24,
     });
-
-    expect(result.response.videos).toEqual([
-      { bytesBase64Encoded: "video", mimeType: "video/mp4" },
-    ]);
 
     await waitForMeteringCalls(meteringFetch, 1, VIDEO_URL);
 
     const payload = readMeteringRequest(meteringFetch, VIDEO_URL);
-    expect(payload.stopReason).toBe("END");
-    expect(payload.durationSeconds).toBe(VIDEO_SECONDS);
+    expect((payload.attributes as Record<string, unknown>).frame_rate).toBe(24);
+    expect(payload).not.toHaveProperty("fps");
   }, 20000);
 
   it("records a successful Vertex upscale with the reference video's seconds", async () => {
@@ -568,6 +678,10 @@ describe("Google failure metering", () => {
     expect(payload.stopReason).toBe("END");
     expect(payload.operationSubtype).toBe("upscale");
     expect(payload.durationSeconds).toBe(VIDEO_SECONDS);
+    expect(payload).not.toHaveProperty("requestedDurationSeconds");
+    expect(payload.videoJobId).toBe("operations/op-1");
+    expect(payload.asyncOperation).toBe(true);
+    expect(payload.completionStatus).toBe("SUCCESS");
     expect((payload.attributes as Record<string, unknown>).video_duration_seconds).toBe(
       VIDEO_SECONDS,
     );
@@ -655,32 +769,36 @@ describe("Google failure metering", () => {
     ["generateImage", "imagen-3.0-generate-002"],
     ["editImage", "imagen-3.0-capability-001"],
     ["upscaleImage", "imagen-3.0-generate-002"],
-  ])("records a failed Vertex %s as an error with no produced image", async (method, model) => {
-    Object.assign(process.env, VERTEX_ENV);
+  ])(
+    "records a Vertex %s Google rate limits as an error with its status and no produced image",
+    async (method, model) => {
+      Object.assign(process.env, VERTEX_ENV);
 
-    const meteringFetch = createFetchMock((url) =>
-      url.includes(":predict") ? failedResponse(429, "quota exceeded") : undefined,
-    );
-    global.fetch = meteringFetch;
+      const meteringFetch = createFetchMock((url) =>
+        url.includes(":predict") ? failedResponse(429, "quota exceeded") : undefined,
+      );
+      global.fetch = meteringFetch;
 
-    const { VertexAIController } = await import("../../../src/google/vertex/index");
-    const controller = new VertexAIController() as unknown as Record<
-      string,
-      (request: unknown) => Promise<unknown>
-    >;
+      const { VertexAIController } = await import("../../../src/google/vertex/index");
+      const controller = new VertexAIController() as unknown as Record<
+        string,
+        (request: unknown) => Promise<unknown>
+      >;
 
-    await expect(
-      controller[method]({ model, prompt: "a cat", referenceImage: "img", image: "img" }),
-    ).rejects.toThrow("quota exceeded");
+      await expect(
+        controller[method]({ model, prompt: "a cat", referenceImage: "img", image: "img" }),
+      ).rejects.toThrow("quota exceeded");
 
-    await waitForMeteringCalls(meteringFetch, 1, IMAGES_URL);
+      await waitForMeteringCalls(meteringFetch, 1, IMAGES_URL);
 
-    const payload = readMeteringRequest(meteringFetch, IMAGES_URL);
-    expect(payload.stopReason).toBe("ERROR");
-    expect(payload.actualImageCount).toBe(0);
-    expect((payload.attributes as Record<string, unknown>).actual_image_count).toBe(0);
-    expect(payload.errorReason).toContain("quota exceeded");
-  });
+      const payload = readMeteringRequest(meteringFetch, IMAGES_URL);
+      expect(payload.stopReason).toBe("ERROR");
+      expect(payload.actualImageCount).toBe(0);
+      expect((payload.attributes as Record<string, unknown>).actual_image_count).toBe(0);
+      expect(payload.errorReason).toContain("quota exceeded");
+      expect(payload.errorCode).toBe(429);
+    },
+  );
 
   it("records a failed Gemini chat as an error", async () => {
     Object.assign(process.env, GENAI_ENV);
@@ -700,6 +818,27 @@ describe("Google failure metering", () => {
     expect(payload.stopReason).toBe("ERROR");
     expect(payload.modelSource).toBe("GOOGLE");
     expectZeroTokens(payload);
+  });
+
+  it("records the status code of a Gemini chat Google rate limits", async () => {
+    Object.assign(process.env, GENAI_ENV);
+    generateReply = () => googleError(429, "Resource has been exhausted ".repeat(20));
+
+    const meteringFetch = successfulGoogleFetch();
+    global.fetch = meteringFetch;
+
+    const { GoogleGenAIController } = await import("../../../src/google/genai/index");
+    await expect(
+      new GoogleGenAIController().createChat(["hi"], "gemini-2.0-flash-001"),
+    ).rejects.toThrow("Resource has been exhausted");
+
+    await waitForMeteringCalls(meteringFetch, 1, COMPLETIONS_URL);
+
+    const payload = readMeteringRequest(meteringFetch, COMPLETIONS_URL);
+    expect(payload).toMatchObject({ stopReason: "ERROR", errorCode: 429 });
+    expect(payload.errorReason).toContain("Resource has been exhausted");
+    expect((payload.errorReason as string).length).toBeLessThanOrEqual(255);
+    expect(payload).not.toHaveProperty("billingSkipped");
   });
 
   it("records a failed Gemini stream open as an error", async () => {
@@ -836,6 +975,7 @@ describe("Google failure metering", () => {
     expect(chatPayload.outputTokenCount).toBe(CANDIDATE_TOKENS);
     expect(chatPayload.totalTokenCount).toBe(TOTAL_TOKENS);
     expect(chatPayload.errorReason).toBeUndefined();
+    expect(chatPayload.errorCode).toBeUndefined();
 
     await controller.generateVideo({
       model: "veo-2.0-generate-001",
@@ -940,6 +1080,50 @@ describe("Google failure metering", () => {
 
     const payload = readMeteringRequest(meteringFetch, VIDEO_URL);
     expect(payload.resolution).toBe("1080p");
+  }, 20000);
+
+  it("sends the priority tier the caller declares at the top level of a Vertex video record", async () => {
+    Object.assign(process.env, VERTEX_ENV);
+
+    const meteringFetch = successfulGoogleFetch();
+    global.fetch = meteringFetch;
+
+    const { VertexAIController } = await import("../../../src/google/vertex/index");
+
+    await new VertexAIController().generateVideo(
+      { model: "veo-2.0-generate-001", prompt: "a cat", duration: VIDEO_SECONDS },
+      { priorityTier: "committed" },
+    );
+    await waitForMeteringCalls(meteringFetch, 1, VIDEO_URL);
+
+    const payload = readMeteringRequest(meteringFetch, VIDEO_URL);
+    expect(payload.priorityTier).toBe("committed");
+    expect(payload.attributes).not.toHaveProperty("service_tier");
+  }, 20000);
+
+  it("sends the priority tier the caller declares on a Vertex image record and drops one Vertex does not offer", async () => {
+    Object.assign(process.env, VERTEX_ENV);
+
+    const meteringFetch = successfulGoogleFetch();
+    global.fetch = meteringFetch;
+
+    const { VertexAIController } = await import("../../../src/google/vertex/index");
+    const controller = new VertexAIController();
+    const request = { model: "imagen-3.0-generate-002", prompt: "a cat" };
+
+    await controller.generateImage(request, { priorityTier: "best_effort" });
+    await waitForMeteringCalls(meteringFetch, 1, IMAGES_URL);
+    await controller.generateImage(request, {
+      priorityTier: "commited",
+    } as unknown as GoogleUsageMetadata);
+    await waitForMeteringCalls(meteringFetch, 2, IMAGES_URL);
+
+    const [accepted, dropped] = meteringCalls(meteringFetch, IMAGES_URL).map(([, init]) =>
+      JSON.parse(String((init as RequestInit).body)),
+    );
+    expect(accepted.priorityTier).toBe("best_effort");
+    expect(dropped).not.toHaveProperty("priorityTier");
+    expect(dropped.operationType).toBe("IMAGE");
   }, 20000);
 });
 

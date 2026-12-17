@@ -5,6 +5,7 @@ import { Config, UsageMetadata } from "../_core/types/index.js";
 import { getLogger } from "../_core/config/manager.js";
 import { sendToRevenium } from "../_core/metering/api-client.js";
 import { buildPayload } from "../_core/metering/payload-builder.js";
+import { readTemperature } from "../_core/metering/provider-call-fields.js";
 import { mapStopReason } from "../_core/stop-reason-mapper.js";
 import { printUsageSummary } from "../_core/prompt/summary-printer.js";
 import {
@@ -16,7 +17,7 @@ import {
 import { runProviderCall } from "../_core/metering/metering-context.js";
 import { resolveConfig, runWithCallConfig } from "../_core/config/call-config.js";
 import { isCostLimitRefusal } from "../_core/resilience/error-handler.js";
-import { resolveCallMetadata } from "../_core/metadata/metadata-builder.js";
+import { resolveCallMetadata, withProviderError } from "../_core/metadata/metadata-builder.js";
 import {
   instrumentProviderStream,
   isStreamRequest,
@@ -56,7 +57,13 @@ export type TrackUsageFn = typeof trackUsageAsync;
 
 type FailedCallTracking = Pick<
   Parameters<TrackUsageFn>[0],
-  "requestId" | "model" | "usageMetadata" | "isStreamed" | "messages" | "enforcementScope"
+  | "requestId"
+  | "model"
+  | "usageMetadata"
+  | "isStreamed"
+  | "messages"
+  | "enforcementScope"
+  | "temperature"
 > & { startTime: number };
 
 const skipTracking: TrackUsageFn = () => undefined;
@@ -77,6 +84,7 @@ export function trackUsageAsync(trackingData: {
   messages?: any;
   responseContent?: string;
   enforcementScope?: EnforcementCriteria;
+  temperature?: number;
 }): void {
   const logger = getLogger();
 
@@ -126,6 +134,7 @@ export function trackUsageAsync(trackingData: {
     modelSource: "PERPLEXITY",
     middlewareSource: MIDDLEWARE_SOURCE,
     usageMetadata: trackingData.usageMetadata,
+    providerFields: { temperature: trackingData.temperature },
     usage: {
       prompt_tokens: trackingData.promptTokens,
       completion_tokens: trackingData.completionTokens,
@@ -157,6 +166,7 @@ function rethrowFailedCall(error: unknown, { startTime, ...call }: FailedCallTra
   if (!isCostLimitRefusal(error)) {
     trackUsageAsync({
       ...call,
+      usageMetadata: withProviderError(call.usageMetadata, error, OpenAI.APIUserAbortError),
       promptTokens: 0,
       completionTokens: 0,
       totalTokens: 0,
@@ -182,6 +192,7 @@ export class StreamingWrapper implements AsyncIterable<any> {
   private maxPromptSize: number;
   private enforcementScope?: EnforcementCriteria;
   private abortSignal?: AbortSignal;
+  private temperature?: number;
 
   constructor(
     stream: AsyncIterable<any>,
@@ -195,6 +206,7 @@ export class StreamingWrapper implements AsyncIterable<any> {
     callConfig: Config | null = resolveConfig(),
     enforcementScope?: EnforcementCriteria,
     abortSignal?: AbortSignal,
+    temperature?: number,
   ) {
     this.stream = stream;
     this.model = model;
@@ -207,13 +219,18 @@ export class StreamingWrapper implements AsyncIterable<any> {
     this.callConfig = callConfig;
     this.enforcementScope = enforcementScope;
     this.abortSignal = abortSignal;
+    this.temperature = temperature;
     this.capturePrompts = runWithCallConfig(callConfig, () => shouldCapturePrompts(metadata));
     this.maxPromptSize = runWithCallConfig(callConfig, getMaxPromptSize);
   }
 
   private track(trackingData: Parameters<TrackUsageFn>[0]): void {
     runWithCallConfig(this.callConfig, () =>
-      this.trackFn({ ...trackingData, enforcementScope: this.enforcementScope }),
+      this.trackFn({
+        ...trackingData,
+        enforcementScope: this.enforcementScope,
+        temperature: this.temperature,
+      }),
     );
   }
 
@@ -290,7 +307,7 @@ export class StreamingWrapper implements AsyncIterable<any> {
         totalTokens,
         duration,
         finishReason: "error",
-        usageMetadata: this.metadata,
+        usageMetadata: withProviderError(this.metadata, error, OpenAI.APIUserAbortError),
         isStreamed: true,
         messages: this.messages,
         responseContent: this.accumulatedContent
@@ -352,6 +369,7 @@ export class CompletionsInterface {
     await enforceCostControls(enforcementScope);
     const startTime = Date.now();
     const transactionId = randomUUID();
+    const temperature = readTemperature(params.temperature);
 
     try {
       const { result: response, meteredElsewhere } = await runProviderCall(
@@ -387,6 +405,7 @@ export class CompletionsInterface {
               ? sanitizeCredentials(responseContent)
               : undefined,
           enforcementScope,
+          temperature,
         });
       }
 
@@ -400,6 +419,7 @@ export class CompletionsInterface {
         isStreamed: false,
         messages: params.messages,
         enforcementScope,
+        temperature,
       });
     }
   }
@@ -436,6 +456,7 @@ export class CompletionsInterface {
     await enforceCostControls(enforcementScope);
     const startTime = Date.now();
     const transactionId = randomUUID();
+    const temperature = readTemperature(params.temperature);
 
     try {
       const { result: stream, meteredElsewhere } = await runProviderCall(
@@ -461,6 +482,7 @@ export class CompletionsInterface {
           this.config,
           enforcementScope,
           stream.controller?.signal,
+          temperature,
         );
 
       return { stream, meter };
@@ -473,6 +495,7 @@ export class CompletionsInterface {
         isStreamed: true,
         messages: params.messages,
         enforcementScope,
+        temperature,
       });
     }
   }

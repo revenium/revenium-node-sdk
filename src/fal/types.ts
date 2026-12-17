@@ -4,6 +4,7 @@ import type { EnforcementCriteria } from "../_core/enforcement/evaluator.js";
 export interface FalConfig {
   falApiKey?: string;
   reveniumApiKey: string;
+  reveniumWriteApiKey?: string;
   reveniumBaseUrl?: string;
   organizationName?: string;
   /** @deprecated Use organizationName instead. Wire-emit uses organizationName only. */
@@ -11,6 +12,7 @@ export interface FalConfig {
   debug?: boolean;
   printSummary?: boolean | "human" | "json";
   teamId?: string;
+  agentVersion?: string;
   capturePrompts?: boolean;
   maxPromptSize?: number;
   failSilent?: boolean;
@@ -29,14 +31,23 @@ export interface FalTrackingData {
   result: Record<string, unknown>;
   isStreamed: boolean;
   requestId?: string;
+  queued?: boolean;
   usageMetadata?: FalUsageMetadata;
   enforcementScope?: EnforcementCriteria;
   onDelivered?: () => void;
   onDeliveryFailure?: () => void;
 }
 
+export interface FalImage {
+  url: string;
+  width?: number;
+  height?: number;
+  content_type?: string;
+}
+
 export interface FalImageResult {
-  images?: Array<{ url: string; width?: number; height?: number; content_type?: string }>;
+  images?: FalImage[];
+  image?: FalImage;
   timings?: Record<string, number>;
   seed?: number;
   has_nsfw_concepts?: boolean[];
@@ -56,6 +67,7 @@ export interface FalAudioResult {
   duration?: number | string;
   text?: string;
   chunks?: Array<{ timestamp?: [number | null, number | null]; text?: string }>;
+  inferred_languages?: string[];
   timings?: Record<string, number>;
 }
 

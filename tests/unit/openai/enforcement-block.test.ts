@@ -1,17 +1,21 @@
-import OpenAI from "openai";
+import OpenAI, { type Uploadable } from "openai";
 import { getConfig, initializeConfig, resetConfig } from "../../../src/_core/config/manager";
 import { DEFAULT_CONFIG, DEFAULT_IMAGE_MODEL, ENV_VARS } from "../../../src/_core/constants";
 import { getRules } from "../../../src/_core/enforcement/cache";
 import {
+  ruleScopeOf,
   startEnforcementPolling,
   stopEnforcementPolling,
 } from "../../../src/_core/enforcement/engine";
-import { resetEnforcementCircuitBreaker } from "../../../src/_core/resilience/circuit-breaker";
+import { resetEnforcementCircuitBreakers } from "../../../src/_core/resilience/circuit-breaker";
 import { CostLimitExceeded } from "../../../src/_core/resilience/error-handler";
 import { applyMeteringReply } from "../../../src/_core/enforcement/metering-blocks";
+import { runWithJobContext } from "../../../src/_core/jobs/job-context";
 import { sendToRevenium } from "../../../src/_core/metering/api-client";
 import {
+  AudioTranscriptionsInterface,
   CompletionsInterface,
+  EmbeddingsInterface,
   ImagesInterface,
   ResponsesInterface,
 } from "../../../src/openai/middleware";
@@ -96,7 +100,7 @@ describe("enforcement blocks an OpenAI chat call with README-only configuration"
     delete process.env[ENV_VARS.ENFORCEMENT_BASE_URL];
 
     resetConfig();
-    resetEnforcementCircuitBreaker();
+    resetEnforcementCircuitBreakers();
     initializeConfig();
 
     servePayload({ rules: [breachedBlockRule] });
@@ -113,7 +117,7 @@ describe("enforcement blocks an OpenAI chat call with README-only configuration"
   afterEach(() => {
     stopEnforcementPolling();
     resetConfig();
-    resetEnforcementCircuitBreaker();
+    resetEnforcementCircuitBreakers();
     jest.useRealTimers();
     delete process.env[ENV_VARS.REVENIUM_API_KEY];
     delete process.env[ENV_VARS.REVENIUM_BASE_URL];
@@ -158,7 +162,7 @@ describe("enforcement blocks an OpenAI chat call with README-only configuration"
     await loadRules();
 
     expect(getConfig()?.reveniumEnforcementBaseUrl).toBeUndefined();
-    expect(getRules()).toHaveLength(1);
+    expect(getRules(ruleScopeOf(getConfig())!.key)).toHaveLength(1);
   });
 
   it("stops a non-streaming chat completion before the provider is called", async () => {
@@ -312,6 +316,50 @@ describe("enforcement blocks an OpenAI chat call with README-only configuration"
     expect(providerCreate).toHaveBeenCalledTimes(1);
   });
 
+  it("blocks only the job type a job-type-filtered cap names", async () => {
+    const completions = await loadFilteredCap("JOB_TYPE", "batch");
+
+    await expect(
+      completions.create(chatParams(), { agenticJobType: "batch" }),
+    ).rejects.toBeInstanceOf(CostLimitExceeded);
+    await completions.create(chatParams(), { agenticJobType: "nightly" });
+
+    expect(providerCreate).toHaveBeenCalledTimes(1);
+  });
+
+  it("blocks a job type sent with a job id the record cannot accept", async () => {
+    const completions = await loadFilteredCap("JOB_TYPE", "batch");
+
+    await expect(
+      completions.create(chatParams(), { agenticJobId: "run/42", agenticJobType: "batch" }),
+    ).rejects.toBeInstanceOf(CostLimitExceeded);
+
+    expect(providerCreate).not.toHaveBeenCalled();
+  });
+
+  it("blocks the job type of the surrounding job context", async () => {
+    const completions = await loadFilteredCap("JOB_TYPE", "batch");
+
+    await expect(
+      runWithJobContext({ agenticJobType: "batch" }, () => completions.create(chatParams())),
+    ).rejects.toBeInstanceOf(CostLimitExceeded);
+
+    expect(providerCreate).not.toHaveBeenCalled();
+  });
+
+  it("blocks the job type set in REVENIUM_AGENTIC_JOB_TYPE", async () => {
+    const completions = await loadFilteredCap("JOB_TYPE", "batch");
+    process.env[ENV_VARS.AGENTIC_JOB_TYPE] = "batch";
+
+    try {
+      await expect(completions.create(chatParams())).rejects.toBeInstanceOf(CostLimitExceeded);
+    } finally {
+      delete process.env[ENV_VARS.AGENTIC_JOB_TYPE];
+    }
+
+    expect(providerCreate).not.toHaveBeenCalled();
+  });
+
   it("blocks an image generation without a model on a cap filtered to the default image model", async () => {
     await loadFilteredCap("MODEL", DEFAULT_IMAGE_MODEL);
     const generate = jest.fn();
@@ -435,7 +483,7 @@ describe("enforcement with Initialize(config) and the team id only in the enviro
     process.env[ENV_VARS.ENFORCEMENT_BASE_URL] = SERVED_HOST;
 
     resetConfig();
-    resetEnforcementCircuitBreaker();
+    resetEnforcementCircuitBreakers();
 
     fetchMock = jest.fn((input: unknown) =>
       Promise.resolve(
@@ -450,7 +498,7 @@ describe("enforcement with Initialize(config) and the team id only in the enviro
   afterEach(() => {
     Reset();
     resetConfig();
-    resetEnforcementCircuitBreaker();
+    resetEnforcementCircuitBreakers();
     jest.useRealTimers();
   });
 
@@ -541,6 +589,105 @@ describe("enforcement with Initialize(config) and the team id only in the enviro
   });
 });
 
+describe("with two Revenium organizations in one process", () => {
+  const orgA = { reveniumApiKey: "hak_org_A", openaiApiKey: "sk-a", reveniumTeamId: "TA" };
+  const orgB = { reveniumApiKey: "hak_org_B", openaiApiKey: "sk-b", reveniumTeamId: "TB" };
+  const orgARule = { ...breachedBlockRule, ruleId: 1, threshold: 1, currentValue: 2 };
+  const orgBRule = { ...breachedBlockRule, ruleId: 2, threshold: 5, currentValue: 9 };
+  let providerCreate: jest.Mock;
+
+  useIsolatedReveniumEnvironment();
+
+  beforeEach(() => {
+    jest.useFakeTimers();
+    process.env[ENV_VARS.ENFORCEMENT_BASE_URL] = SERVED_HOST;
+
+    resetConfig();
+    resetEnforcementCircuitBreakers();
+
+    providerCreate = jest.fn().mockResolvedValue({
+      id: "chatcmpl-1",
+      model: "gpt-4o",
+      choices: [{ message: { content: "ok" }, finish_reason: "stop" }],
+      usage: { prompt_tokens: 1, completion_tokens: 1, total_tokens: 2 },
+    });
+  });
+
+  afterEach(() => {
+    Reset();
+    resetConfig();
+    resetEnforcementCircuitBreakers();
+    jest.useRealTimers();
+  });
+
+  function serveOrganizations(orgARules: unknown[], orgBRules: unknown[]): void {
+    const rulesByRequest = new Map([
+      [`${servedRulesUrl(orgA.reveniumTeamId)} ${orgA.reveniumApiKey}`, orgARules],
+      [`${servedRulesUrl(orgB.reveniumTeamId)} ${orgB.reveniumApiKey}`, orgBRules],
+    ]);
+    global.fetch = jest.fn((input: unknown, init?: RequestInit) => {
+      const apiKey = (init?.headers as Record<string, string> | undefined)?.["x-api-key"];
+      const rules = rulesByRequest.get(`${String(input)} ${apiKey}`);
+      return Promise.resolve(rules ? respondWith(200, { rules }) : respondWith(404));
+    }) as unknown as typeof fetch;
+  }
+
+  async function configureBothOrganizations(): Promise<{
+    chatAsA: () => Promise<unknown>;
+    chatAsB: () => Promise<unknown>;
+  }> {
+    Initialize(orgA);
+    const clientA = GetClient();
+    Configure(orgB);
+    const clientB = GetClient();
+    await jest.advanceTimersByTimeAsync(40_000);
+
+    const provider = { chat: { completions: { create: providerCreate } } } as unknown as OpenAI;
+    const chat = (config: Config) => () =>
+      new CompletionsInterface(provider, config, providerInfo).create({
+        model: "gpt-4o",
+        messages: [{ role: "user", content: "hi" }],
+      });
+    return { chatAsA: chat(clientA.getConfig()), chatAsB: chat(clientB.getConfig()) };
+  }
+
+  it("lets the first organization through when only the second one is over its limit", async () => {
+    serveOrganizations([], [orgBRule]);
+    const { chatAsA, chatAsB } = await configureBothOrganizations();
+
+    await expect(chatAsA()).resolves.toBeDefined();
+    expect(providerCreate).toHaveBeenCalledTimes(1);
+    await expect(chatAsB()).rejects.toBeInstanceOf(CostLimitExceeded);
+    expect(providerCreate).toHaveBeenCalledTimes(1);
+  });
+
+  it("keeps blocking the first organization after the second one is configured", async () => {
+    serveOrganizations([orgARule], []);
+    const { chatAsA, chatAsB } = await configureBothOrganizations();
+
+    await expect(chatAsA()).rejects.toBeInstanceOf(CostLimitExceeded);
+    await expect(chatAsB()).resolves.toBeDefined();
+    expect(providerCreate).toHaveBeenCalledTimes(1);
+  });
+
+  it("reports each organization's own rule and figures when both are over their limits", async () => {
+    serveOrganizations([orgARule], [orgBRule]);
+    const { chatAsA, chatAsB } = await configureBothOrganizations();
+
+    await expect(chatAsA()).rejects.toMatchObject({
+      ruleId: "1",
+      threshold: 1,
+      currentValue: 2,
+    });
+    await expect(chatAsB()).rejects.toMatchObject({
+      ruleId: "2",
+      threshold: 5,
+      currentValue: 9,
+    });
+    expect(providerCreate).not.toHaveBeenCalled();
+  });
+});
+
 describe("a BLOCK directive on the metering reply stops the next OpenAI call", () => {
   const blockReply = {
     enforcement: { action: "BLOCK", ruleName: "stub-cap", message: "Daily cap reached" },
@@ -590,6 +737,35 @@ describe("a BLOCK directive on the metering reply stops the next OpenAI call", (
     await expect(completions.create(params, metadata)).rejects.toThrow("Daily cap reached");
     await expect(
       completions.create(params, { subscriber: { id: "sub-2" } }),
+    ).resolves.toBeDefined();
+    expect(providerCreate).toHaveBeenCalledTimes(2);
+  });
+
+  it("keeps a metering BLOCK for one job type off calls of another", async () => {
+    const providerCreate = jest.fn().mockResolvedValue({
+      id: "chatcmpl-1",
+      model: "gpt-4o-2024-08-06",
+      choices: [{ message: { content: "ok" }, finish_reason: "stop" }],
+      usage: { prompt_tokens: 1, completion_tokens: 1, total_tokens: 2 },
+    });
+    const client = { chat: { completions: { create: providerCreate } } } as unknown as OpenAI;
+    const completions = new CompletionsInterface(client, config, providerInfo);
+    const params: OpenAI.ChatCompletionCreateParamsNonStreaming = {
+      model: "gpt-4o",
+      messages: [{ role: "user", content: "hi" }],
+    };
+
+    await completions.create(params, { ...metadata, agenticJobType: "batch" });
+    await blockFromMeteredScope();
+
+    await expect(
+      completions.create(params, { ...metadata, agenticJobType: "batch" }),
+    ).rejects.toThrow("Daily cap reached");
+    await expect(
+      completions.create(params, { ...metadata, agenticJobType: "BATCH" }),
+    ).rejects.toThrow("Daily cap reached");
+    await expect(
+      completions.create(params, { ...metadata, agenticJobType: "nightly" }),
     ).resolves.toBeDefined();
     expect(providerCreate).toHaveBeenCalledTimes(2);
   });
@@ -712,5 +888,50 @@ describe("a cost limit refusal raised beneath the OpenAI SDK, as by the LiteLLM 
 
     expect(create).toHaveBeenCalledTimes(1);
     expect(sendToRevenium).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    {
+      method: "image generation",
+      call: (provider: jest.Mock) =>
+        new ImagesInterface(
+          { generate: provider } as unknown as OpenAI.Images,
+          config,
+          providerInfo,
+        ).generate({ model: "gpt-image-1", prompt: "a cat" }),
+    },
+    {
+      method: "transcription",
+      call: (provider: jest.Mock) =>
+        new AudioTranscriptionsInterface(
+          { create: provider } as unknown as OpenAI.Audio.Transcriptions,
+          config,
+          providerInfo,
+        ).create({ model: "whisper-1", file: {} as Uploadable }),
+    },
+    {
+      method: "embedding",
+      call: (provider: jest.Mock) =>
+        new EmbeddingsInterface(
+          { embeddings: { create: provider } } as unknown as OpenAI,
+          config,
+          providerInfo,
+        ).create({ model: "text-embedding-3-small", input: "hi" }),
+    },
+  ])("is not metered as a failed $method, unlike a provider error on it", async ({ call }) => {
+    const providerError = new Error("Your request was rejected");
+    const provider = jest.fn().mockRejectedValueOnce(refusal).mockRejectedValueOnce(providerError);
+
+    await expect(call(provider)).rejects.toBe(refusal);
+    await flushPromises();
+    expect(sendToRevenium).not.toHaveBeenCalled();
+
+    await expect(call(provider)).rejects.toBe(providerError);
+    await flushPromises();
+    expect(provider).toHaveBeenCalledTimes(2);
+    expect(sendToRevenium).toHaveBeenCalledTimes(1);
+    expect(jest.mocked(sendToRevenium).mock.calls[0][0]).toEqual(
+      expect.objectContaining({ stopReason: "ERROR", errorReason: providerError.message }),
+    );
   });
 });

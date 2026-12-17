@@ -26,6 +26,7 @@ beforeEach(async () => {
   delete process.env.REVENIUM_AGENTIC_JOB_NAME;
   delete process.env.REVENIUM_AGENTIC_JOB_TYPE;
   delete process.env.REVENIUM_AGENTIC_JOB_VERSION;
+  delete process.env.REVENIUM_CREDENTIAL_ALIAS;
   const ctx = await import("../../src/_core/jobs/job-context");
   const builder = await import("../../src/_core/metadata/metadata-builder");
   const manager = await import("../../src/_core/config/manager");
@@ -46,6 +47,7 @@ afterEach(() => {
   delete process.env.REVENIUM_AGENTIC_JOB_NAME;
   delete process.env.REVENIUM_AGENTIC_JOB_TYPE;
   delete process.env.REVENIUM_AGENTIC_JOB_VERSION;
+  delete process.env.REVENIUM_CREDENTIAL_ALIAS;
   jest.restoreAllMocks();
 });
 

@@ -4,8 +4,17 @@ import {
   type EnforcementRule,
   type EnforcementSnapshot,
 } from "../../../src/_core/enforcement/cache";
-import { enforcePreCallRules } from "../../../src/_core/enforcement/evaluator";
+import {
+  buildEnforcementCriteria,
+  enforcePreCallRules,
+} from "../../../src/_core/enforcement/evaluator";
+import { ENV_VARS } from "../../../src/_core/constants";
+import { getConfig, resetConfig, setConfig } from "../../../src/_core/config/manager";
+import { ruleScopeOf } from "../../../src/_core/enforcement/engine";
+import { buildMetadataFields } from "../../../src/_core/metadata/metadata-builder";
+import { runWithJobContext } from "../../../src/_core/jobs/job-context";
 import { CostLimitExceeded } from "../../../src/_core/resilience/error-handler";
+import { createReveniumConfig } from "../../helpers/fixtures";
 
 const perPersonRule: EnforcementRule = {
   ruleId: 201,
@@ -48,7 +57,7 @@ const pooledRule: EnforcementRule = {
 };
 
 function snapshotOf(rules: EnforcementRule[], departments?: Partial<EnforcementSnapshot>): void {
-  setRules({
+  setRules(ruleScopeOf(getConfig())!.key, {
     rules,
     departmentBlocks: departments?.departmentBlocks ?? new Map(),
     departmentBlockBalances: departments?.departmentBlockBalances ?? new Map(),
@@ -56,8 +65,13 @@ function snapshotOf(rules: EnforcementRule[], departments?: Partial<EnforcementS
 }
 
 describe("enforcePreCallRules", () => {
+  beforeEach(() => {
+    setConfig(createReveniumConfig({ reveniumTeamId: "team-1" }));
+  });
+
   afterEach(() => {
     clearCache();
+    resetConfig();
   });
 
   it("lets a non-breached person through a per-person rule", () => {
@@ -310,5 +324,134 @@ describe("enforcePreCallRules", () => {
     expect(() =>
       enforcePreCallRules({ subscriberEmail: "bob@example.com", provider: "OpenAI" }),
     ).not.toThrow();
+  });
+
+  it("blocks a breached job-type rule only for that job type", () => {
+    snapshotOf([
+      {
+        ...pooledRule,
+        filters: [{ dimension: "JOB_TYPE", operator: "IS", value: "batch", values: [] }],
+      },
+    ]);
+
+    expect(() => enforcePreCallRules({ agenticJobType: "Batch" })).toThrow(CostLimitExceeded);
+    expect(() => enforcePreCallRules({ agenticJobType: "nightly" })).not.toThrow();
+    expect(() => enforcePreCallRules({})).not.toThrow();
+  });
+});
+
+describe("buildEnforcementCriteria", () => {
+  beforeEach(() => {
+    delete process.env.REVENIUM_CREDENTIAL_ALIAS;
+  });
+
+  afterEach(() => {
+    delete process.env[ENV_VARS.AGENTIC_JOB_TYPE];
+    delete process.env.REVENIUM_CREDENTIAL_ALIAS;
+  });
+
+  it("checks the credential alias the metered record carries", () => {
+    process.env.REVENIUM_CREDENTIAL_ALIAS = "env-alias";
+
+    expect(buildEnforcementCriteria(undefined, "gpt-4o", "OpenAI").credential).toBe("env-alias");
+    expect(
+      buildEnforcementCriteria({ subscriber: { id: "user-1" } }, "gpt-4o", "OpenAI").credential,
+    ).toBeUndefined();
+    expect(buildMetadataFields({ subscriber: { id: "user-1" } }).subscriber).toEqual({
+      id: "user-1",
+    });
+  });
+
+  it("drops a credential alias longer than 255 characters without a second warning", () => {
+    const warn = jest.spyOn(console, "warn").mockImplementation(() => undefined);
+    process.env.REVENIUM_CREDENTIAL_ALIAS = "a".repeat(256);
+
+    expect(buildEnforcementCriteria(undefined, "gpt-4o", "OpenAI").credential).toBeUndefined();
+    expect(warn).not.toHaveBeenCalled();
+
+    process.env.REVENIUM_CREDENTIAL_ALIAS = "a".repeat(255);
+
+    expect(buildEnforcementCriteria(undefined, "gpt-4o", "OpenAI").credential).toBe(
+      "a".repeat(255),
+    );
+  });
+
+  it("reads the job type from REVENIUM_AGENTIC_JOB_TYPE", () => {
+    process.env[ENV_VARS.AGENTIC_JOB_TYPE] = "env-type";
+
+    expect(buildEnforcementCriteria(undefined, "gpt-4o", "OpenAI").agenticJobType).toBe("env-type");
+  });
+
+  it("prefers the job context over REVENIUM_AGENTIC_JOB_TYPE", () => {
+    process.env[ENV_VARS.AGENTIC_JOB_TYPE] = "env-type";
+
+    expect(
+      runWithJobContext(
+        { agenticJobType: "context-type" },
+        () => buildEnforcementCriteria(undefined, "gpt-4o", "OpenAI").agenticJobType,
+      ),
+    ).toBe("context-type");
+  });
+
+  it("prefers usage metadata over the job context", () => {
+    expect(
+      runWithJobContext(
+        { agenticJobType: "context-type" },
+        () =>
+          buildEnforcementCriteria({ agenticJobType: "call-type" }, "gpt-4o", "OpenAI")
+            .agenticJobType,
+      ),
+    ).toBe("call-type");
+  });
+
+  it.each([
+    {
+      scenario: "a rejected per-call job id without fallback",
+      metadata: { agenticJobId: "run/42", agenticJobType: "batch" },
+      context: {},
+      expectedJobId: undefined,
+      expectedJobType: "batch",
+    },
+    {
+      scenario: "a rejected per-call job id and an accepted job context id",
+      metadata: { agenticJobId: "run/42", agenticJobType: "batch" },
+      context: { agenticJobId: "context-job" },
+      expectedJobId: "context-job",
+      expectedJobType: undefined,
+    },
+    {
+      scenario: "a rejected job context id and null usage metadata",
+      metadata: null as unknown as undefined,
+      context: { agenticJobId: "run/42", agenticJobType: "batch" },
+      expectedJobId: undefined,
+      expectedJobType: "batch",
+    },
+  ])(
+    "reads the job type the metered record carries with $scenario",
+    ({ metadata, context, expectedJobId, expectedJobType }) => {
+      jest.spyOn(console, "warn").mockImplementation(() => undefined);
+
+      runWithJobContext(context, () => {
+        const record = buildMetadataFields(metadata);
+
+        expect(buildEnforcementCriteria(metadata, "gpt-4o", "OpenAI").agenticJobType).toBe(
+          expectedJobType,
+        );
+        expect(record.agenticJobType).toBe(expectedJobType);
+        expect(record.agenticJobId).toBe(expectedJobId);
+      });
+    },
+  );
+
+  it("leaves the rejected job id warning to the metered record", () => {
+    const warn = jest.spyOn(console, "warn").mockImplementation(() => undefined);
+    const metadata = { agenticJobId: "run/42", agenticJobType: "batch" };
+
+    buildEnforcementCriteria(metadata, "gpt-4o", "OpenAI");
+    expect(warn).not.toHaveBeenCalled();
+
+    buildMetadataFields(metadata);
+    expect(warn).toHaveBeenCalledTimes(1);
+    warn.mockRestore();
   });
 });

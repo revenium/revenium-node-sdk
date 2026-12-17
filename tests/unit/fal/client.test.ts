@@ -133,6 +133,53 @@ describe("ReveniumFal.subscribe", () => {
     await new Promise((resolve) => setTimeout(resolve, 50));
     const body = JSON.parse(mockFetch.mock.calls[0][1].body);
     expect(body.operationType).toBe("VIDEO");
+    expect(body.videoJobId).toBe("req-video-2");
+    expect(body.asyncOperation).toBe(true);
+  });
+
+  it("sends no job id fal never issued when the result has no request id", async () => {
+    const mockFetch = createMockFetch();
+    global.fetch = mockFetch;
+
+    mockSubscribe.mockResolvedValue({
+      data: { video: { url: "https://example.com/v.mp4" } },
+      requestId: "",
+    });
+
+    const client = new ReveniumFal({ reveniumApiKey: "hak_test_key" });
+    await client.subscribe("fal-ai/kling-video/v2/master/text-to-video", {
+      input: { prompt: "test", duration: 10 },
+    });
+
+    await new Promise((resolve) => setTimeout(resolve, 50));
+    const [, init] = mockFetch.mock.calls[0];
+    const body = JSON.parse(init.body);
+    expect(body).not.toHaveProperty("videoJobId");
+    expect(body.asyncOperation).toBe(true);
+    expect(init.headers["Idempotency-Key"]).toMatch(/^fal-[0-9a-f-]{36}$/);
+  });
+
+  it("captures the prompt and the single upscaled image when the client turns capture on", async () => {
+    const mockFetch = createMockFetch();
+    global.fetch = mockFetch;
+
+    mockSubscribe.mockResolvedValue({
+      data: { image: { url: "https://example.com/upscaled.png" } },
+      requestId: "req-upscale-1",
+    });
+
+    const client = new ReveniumFal({ reveniumApiKey: "hak_test_key", capturePrompts: true });
+    await client.subscribe("fal-ai/clarity-upscaler", {
+      input: { prompt: "sharpen the details", image_url: "https://example.com/in.png" },
+    });
+
+    await new Promise((resolve) => setTimeout(resolve, 50));
+    const body = JSON.parse(mockFetch.mock.calls[0][1].body);
+    expect(body.operationSubtype).toBe("upscale");
+    expect(JSON.parse(body.inputMessages)).toEqual([
+      { role: "user", content: "sharpen the details" },
+    ]);
+    expect(JSON.parse(body.outputResponse)).toEqual(["https://example.com/upscaled.png"]);
   });
 });
 

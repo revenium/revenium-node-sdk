@@ -63,6 +63,16 @@ export class StreamProcessingError extends ReveniumError {
   }
 }
 
+export class ProviderHttpError extends ReveniumError {
+  public readonly status: number;
+
+  constructor(message: string, status: number) {
+    super(message, "PROVIDER_HTTP_ERROR", { status });
+    this.name = "ProviderHttpError";
+    this.status = status;
+  }
+}
+
 export interface CostLimitDirective {
   ruleName: string | null;
   message: string | null;
@@ -166,6 +176,27 @@ export function getErrorMessage(error: unknown): string {
     if (typeof message === "string") return message;
   }
   return "Unknown error occurred";
+}
+
+export function isHttpStatusCode(value: unknown): value is number {
+  return typeof value === "number" && Number.isInteger(value) && value >= 100 && value <= 599;
+}
+
+export function getErrorStatus(error: unknown): number | undefined {
+  if (!error || typeof error !== "object" || !("status" in error)) return undefined;
+  const { status } = error as { status: unknown };
+  return isHttpStatusCode(status) ? status : undefined;
+}
+
+export type SdkAbortError = abstract new (...args: never[]) => Error;
+
+export function isAbortError(error: unknown, sdkAbortError?: SdkAbortError): boolean {
+  if (sdkAbortError && error instanceof sdkAbortError) return true;
+  if (!error || typeof error !== "object") return false;
+  return (
+    (error as { name?: unknown }).name === "AbortError" ||
+    error.constructor?.name === "APIUserAbortError"
+  );
 }
 
 export function safeAsyncOperation<T>(

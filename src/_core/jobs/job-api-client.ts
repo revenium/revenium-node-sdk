@@ -1,7 +1,17 @@
 import { randomUUID } from "crypto";
 import { stripReveniumServicePrefix } from "../base-url.js";
+import { layerOnEnvironment } from "../config/client-config.js";
 import { getConfig, getLogger } from "../config/manager.js";
-import { DEFAULT_REVENIUM_BASE_URL, API_ENDPOINTS, ENV_VARS } from "../constants.js";
+import {
+  API_ENDPOINTS,
+  DEFAULT_CONFIG,
+  DEFAULT_REVENIUM_BASE_URL,
+  ENV_VARS,
+  HTTP_FORBIDDEN,
+  METERING_API_KEY_PREFIX,
+} from "../constants.js";
+import { ConfigurationError, ReveniumApiError } from "../resilience/error-handler.js";
+import type { ReveniumConfig } from "../types/index.js";
 import { withRetry, HttpError, parseRetryAfter } from "../resilience/retry.js";
 import {
   OutcomeAlreadyReportedError,
@@ -9,45 +19,79 @@ import {
   OutcomeAmendConflictError,
 } from "../types/jobs.js";
 import type {
+  Baseline,
+  BaselineResource,
   JobOutcome,
   JobOutcomeAmendment,
   JobOutcomeRevisionEntry,
+  JobOutcomeMetric,
   JobResource,
+  JobsRequestOptions,
+  JobTypeEconomics,
+  JobTypeEconomicsResource,
+  OutcomeMetricEntry,
+  PeriodFactEntry,
   JobROIResource,
   JobTimelineResource,
   ConversionFunnelResource,
   ListJobsParams,
+  ListJobOutcomeMetricsParams,
   ConversionFunnelParams,
   PageInfo,
   PagedResponse,
 } from "../types/jobs.js";
 
+type QueryParams = Record<string, string | number | undefined>;
+
+interface JobRequestOptions {
+  query?: QueryParams;
+  apiKey?: string;
+}
+
+const WRITE_KEY_HINT = `set ${ENV_VARS.WRITE_API_KEY} to a write key (rev_sk_) or provide reveniumWriteApiKey in config`;
+
+function resolveJobApiKey(settings: Partial<ReveniumConfig>, apiKey?: string): string {
+  const resolvedApiKey = apiKey ?? settings.reveniumWriteApiKey ?? settings.reveniumApiKey;
+  if (!resolvedApiKey) {
+    throw new ConfigurationError(`No Revenium API key for the Jobs API: ${WRITE_KEY_HINT}`);
+  }
+  if (resolvedApiKey.startsWith(METERING_API_KEY_PREFIX)) {
+    throw new ConfigurationError(
+      `The Jobs API refuses metering keys (${METERING_API_KEY_PREFIX}): ${WRITE_KEY_HINT}`,
+    );
+  }
+  return resolvedApiKey;
+}
+
+function readJobSettings(): Partial<ReveniumConfig> {
+  return layerOnEnvironment(getConfig() ?? {});
+}
+
+export function resolveJobTeamId(teamId?: string, settings = readJobSettings()): string {
+  const resolvedTeamId = teamId || settings.reveniumTeamId;
+  if (!resolvedTeamId) {
+    throw new ConfigurationError(
+      `teamId is required: provide it as a parameter, set reveniumTeamId in config, or set ${ENV_VARS.TEAM_ID}`,
+    );
+  }
+  return resolvedTeamId;
+}
+
 function buildJobRequest(
   path: string,
   teamId?: string,
+  { query = {}, apiKey }: JobRequestOptions = {},
 ): { url: string; headers: Record<string, string> } {
-  const config = getConfig();
-
-  const resolvedTeamId = teamId || config?.reveniumTeamId || process.env[ENV_VARS.TEAM_ID];
-  if (!resolvedTeamId) {
-    throw new Error(
-      "teamId is required: provide it as a parameter or set REVENIUM_TEAM_ID environment variable",
-    );
-  }
-
-  if (!config?.reveniumApiKey) {
-    throw new Error(
-      "Revenium API key is not configured: set REVENIUM_METERING_API_KEY environment variable or provide reveniumApiKey in config",
-    );
-  }
-
-  const baseUrl = stripReveniumServicePrefix(config.reveniumBaseUrl || DEFAULT_REVENIUM_BASE_URL);
-  const separator = path.includes("?") ? "&" : "?";
-  const url = `${baseUrl}${API_ENDPOINTS.JOBS}${path}${separator}teamId=${encodeURIComponent(resolvedTeamId)}`;
+  const settings = readJobSettings();
+  const resolvedTeamId = resolveJobTeamId(teamId, settings);
+  const resolvedApiKey = resolveJobApiKey(settings, apiKey);
+  const baseUrl = stripReveniumServicePrefix(settings.reveniumBaseUrl || DEFAULT_REVENIUM_BASE_URL);
+  const queryString = buildQueryString({ ...query, teamId: resolvedTeamId });
+  const url = `${baseUrl}${API_ENDPOINTS.JOBS}${path}?${queryString}`;
 
   const headers: Record<string, string> = {
     Accept: "application/json",
-    "x-api-key": config.reveniumApiKey,
+    "x-api-key": resolvedApiKey,
   };
 
   return { url, headers };
@@ -133,10 +177,8 @@ export async function reportJobOutcome(
 export async function listJobs(
   params: ListJobsParams & { teamId?: string } = {},
 ): Promise<PagedResponse<JobResource>> {
-  const { teamId, ...queryParams } = params;
-  const queryString = buildQueryString(queryParams);
-  const path = queryString ? `?${queryString}` : "";
-  const { url, headers } = buildJobRequest(path, teamId);
+  const { teamId, ...query } = params;
+  const { url, headers } = buildJobRequest("", teamId, { query });
 
   const response = await fetch(url, { method: "GET", headers });
   const raw = await handleResponse<SpringPageResponse>(response, "Failed to list jobs");
@@ -180,10 +222,8 @@ export async function getJobTransactions(
 export async function getConversionFunnel(
   params: ConversionFunnelParams & { teamId?: string } = {},
 ): Promise<ConversionFunnelResource> {
-  const { teamId, ...queryParams } = params;
-  const queryString = buildQueryString(queryParams);
-  const path = `/conversion-funnel${queryString ? `?${queryString}` : ""}`;
-  const { url, headers } = buildJobRequest(path, teamId);
+  const { teamId, ...query } = params;
+  const { url, headers } = buildJobRequest("/conversion-funnel", teamId, { query });
 
   const response = await fetch(url, { method: "GET", headers });
   return handleResponse<ConversionFunnelResource>(response, "Failed to get conversion funnel");
@@ -194,10 +234,6 @@ export async function amendJobOutcome(
   amendment: JobOutcomeAmendment,
   teamId?: string,
 ): Promise<JobResource> {
-  if (!amendment.reason || amendment.reason.trim() === "") {
-    throw new Error("amendJobOutcome: reason is required and must be non-blank");
-  }
-
   const logger = getLogger();
   const { url, headers } = buildJobRequest(`/${encodeURIComponent(jobId)}/outcome`, teamId);
 
@@ -233,6 +269,193 @@ export async function getJobOutcomeHistory(
   );
 }
 
+type JobsKeyScope = "read or write" | "write";
+
+interface JobsCall {
+  method: "GET" | "POST" | "PUT";
+  path: string;
+  errorContext: string;
+  scope: JobsKeyScope;
+  context: Record<string, string>;
+  options: JobsRequestOptions & { query?: QueryParams };
+  body?: unknown;
+}
+
+function describeJobsFailure(response: Response, { errorContext, scope }: JobsCall): string {
+  if (response.status === 404) return `${errorContext}: not found`;
+  const failure = `${errorContext}: ${response.status} ${response.statusText}`;
+  return response.status === HTTP_FORBIDDEN
+    ? `${failure}. The API key needs ${scope} scope, and a metering-only key is refused: pass one as apiKey or set ${ENV_VARS.WRITE_API_KEY}. A 403 also comes back when the key has no access to the team.`
+    : failure;
+}
+
+async function callJobs<T>(call: JobsCall, read: (response: Response) => Promise<T>): Promise<T> {
+  const { teamId, apiKey, query } = call.options;
+  const { url, headers } = buildJobRequest(call.path, teamId, { query, apiKey });
+  const hasBody = call.body !== undefined;
+  const controller = new AbortController();
+  const timeout = setTimeout(() => controller.abort(), DEFAULT_CONFIG.API_TIMEOUT);
+
+  try {
+    const response = await fetch(url, {
+      method: call.method,
+      headers: hasBody ? { ...headers, "Content-Type": "application/json" } : headers,
+      body: hasBody ? JSON.stringify(call.body) : undefined,
+      signal: controller.signal,
+    });
+
+    if (!response.ok) {
+      throw new ReveniumApiError(
+        describeJobsFailure(response, call),
+        response.status,
+        await response.text().catch(() => undefined),
+        call.context,
+      );
+    }
+
+    return await read(response);
+  } finally {
+    clearTimeout(timeout);
+  }
+}
+
+const readJson = <T>(response: Response): Promise<T> => response.json() as Promise<T>;
+
+const ignoreBody = async (): Promise<void> => undefined;
+
+export async function listJobOutcomeMetrics(
+  jobId: string,
+  params: ListJobOutcomeMetricsParams & JobsRequestOptions = {},
+): Promise<PagedResponse<JobOutcomeMetric>> {
+  const { teamId, apiKey, ...query } = params;
+  return callJobs(
+    {
+      method: "GET",
+      path: `/${encodeURIComponent(jobId)}/outcome/metrics`,
+      errorContext: `Failed to list outcome metrics for ${jobId}`,
+      scope: "read or write",
+      context: { jobId },
+      options: { teamId, apiKey, query },
+    },
+    async (response) =>
+      normalizePagedResponse<JobOutcomeMetric>((await response.json()) as SpringPageResponse),
+  );
+}
+
+export async function appendJobOutcomeMetrics(
+  jobId: string,
+  metrics: OutcomeMetricEntry[],
+  options: JobsRequestOptions = {},
+): Promise<void> {
+  return callJobs(
+    {
+      method: "POST",
+      path: `/${encodeURIComponent(jobId)}/outcome/metrics`,
+      errorContext: `Failed to append outcome metrics for ${jobId}`,
+      scope: "write",
+      context: { jobId },
+      options,
+      body: metrics,
+    },
+    ignoreBody,
+  );
+}
+
+function jobTypePath(jobType: string, resource: string): string {
+  return `/types/${encodeURIComponent(jobType)}/${resource}`;
+}
+
+export async function getJobTypeEconomics(
+  jobType: string,
+  options: JobsRequestOptions = {},
+): Promise<JobTypeEconomicsResource> {
+  return callJobs(
+    {
+      method: "GET",
+      path: jobTypePath(jobType, "economics"),
+      errorContext: `Failed to get economics for job type ${jobType}`,
+      scope: "read or write",
+      context: { jobType },
+      options,
+    },
+    readJson<JobTypeEconomicsResource>,
+  );
+}
+
+export async function upsertJobTypeEconomics(
+  jobType: string,
+  economics: JobTypeEconomics,
+  options: JobsRequestOptions = {},
+): Promise<JobTypeEconomicsResource> {
+  return callJobs(
+    {
+      method: "PUT",
+      path: jobTypePath(jobType, "economics"),
+      errorContext: `Failed to save economics for job type ${jobType}`,
+      scope: "write",
+      context: { jobType },
+      options,
+      body: economics,
+    },
+    readJson<JobTypeEconomicsResource>,
+  );
+}
+
+export async function listJobTypeBaselines(
+  jobType: string,
+  options: JobsRequestOptions = {},
+): Promise<BaselineResource[]> {
+  return callJobs(
+    {
+      method: "GET",
+      path: jobTypePath(jobType, "baselines"),
+      errorContext: `Failed to list baselines for job type ${jobType}`,
+      scope: "read or write",
+      context: { jobType },
+      options,
+    },
+    readJson<BaselineResource[]>,
+  );
+}
+
+export async function createJobTypeBaseline(
+  jobType: string,
+  baseline: Baseline,
+  options: JobsRequestOptions = {},
+): Promise<BaselineResource> {
+  return callJobs(
+    {
+      method: "POST",
+      path: jobTypePath(jobType, "baselines"),
+      errorContext: `Failed to create a baseline for job type ${jobType}`,
+      scope: "write",
+      context: { jobType },
+      options,
+      body: baseline,
+    },
+    readJson<BaselineResource>,
+  );
+}
+
+export async function appendJobTypePeriodFacts(
+  jobType: string,
+  facts: PeriodFactEntry[],
+  options: JobsRequestOptions = {},
+): Promise<void> {
+  return callJobs(
+    {
+      method: "POST",
+      path: jobTypePath(jobType, "facts"),
+      errorContext: `Failed to append period facts for job type ${jobType}`,
+      scope: "write",
+      context: { jobType },
+      options,
+      body: facts,
+    },
+    ignoreBody,
+  );
+}
+
 interface SpringPageResponse {
   _embedded?: Record<string, unknown[]>;
   content?: unknown[];
@@ -251,7 +474,7 @@ function normalizePagedResponse<T>(raw: SpringPageResponse): PagedResponse<T> {
   return { content: items as T[], page };
 }
 
-function buildQueryString(params: Record<string, string | number | undefined>): string {
+function buildQueryString(params: QueryParams): string {
   return Object.entries(params)
     .filter(([, value]) => value !== undefined)
     .map(([key, value]) => `${encodeURIComponent(key)}=${encodeURIComponent(String(value))}`)

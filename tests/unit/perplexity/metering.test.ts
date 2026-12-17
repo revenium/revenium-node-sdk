@@ -42,6 +42,10 @@ async function flushPromises(): Promise<void> {
   await new Promise((resolve) => setImmediate(resolve));
 }
 
+function wirePayload(): Record<string, unknown> {
+  return JSON.parse(JSON.stringify(jest.mocked(sendToRevenium).mock.calls[0][0]));
+}
+
 function buildCompletions(create: jest.Mock): InstanceType<typeof CompletionsInterface> {
   return new CompletionsInterface(
     { chat: { completions: { create } } } as unknown as OpenAI,
@@ -129,6 +133,45 @@ describe("Perplexity chat metering", () => {
       expect.objectContaining({ ...METERED_TOKENS, ...METERED_COST, isStreamed: true }),
       expect.anything(),
     );
+  });
+
+  it("sends a zero request temperature on a non-streamed chat", async () => {
+    const create = jest.fn().mockResolvedValue(chatCompletion(TOKEN_USAGE));
+    await buildCompletions(create).create({ ...CHAT_REQUEST, temperature: 0 });
+    await flushPromises();
+
+    expect(jest.mocked(sendToRevenium).mock.calls[0][0]).toMatchObject({ temperature: 0 });
+  });
+
+  it("sends the request temperature on a chat the provider rejects", async () => {
+    const create = jest.fn().mockRejectedValue(new Error("provider down"));
+
+    await expect(
+      buildCompletions(create).create({ ...CHAT_REQUEST, temperature: 0.4 }),
+    ).rejects.toThrow("provider down");
+    await flushPromises();
+
+    expect(jest.mocked(sendToRevenium).mock.calls[0][0]).toMatchObject({
+      temperature: 0.4,
+      stopReason: "ERROR",
+    });
+  });
+
+  it("sends the request temperature on a streamed chat", async () => {
+    const create = jest.fn().mockImplementation(async function* () {
+      yield* providerChunks();
+    });
+    const stream = await buildCompletions(create).createStreaming({
+      ...CHAT_REQUEST,
+      temperature: 0.5,
+      stream: true,
+    });
+    for await (const _chunk of stream) {
+      void _chunk;
+    }
+    await flushPromises();
+
+    expect(jest.mocked(sendToRevenium).mock.calls[0][0]).toMatchObject({ temperature: 0.5 });
   });
 
   it("sends the Perplexity-reported cost when the caller stops reading a streamed chat", async () => {
@@ -300,9 +343,52 @@ describe("Perplexity create with stream: true", () => {
 
     expect(sendToRevenium).toHaveBeenCalledTimes(1);
     expect(sendToRevenium).toHaveBeenCalledWith(
-      expect.objectContaining({ stopReason: "ERROR", isStreamed: true }),
+      expect.objectContaining({
+        stopReason: "ERROR",
+        isStreamed: true,
+        errorReason: "stream broke",
+      }),
       expect.anything(),
     );
+  });
+
+  it("sends the provider's reason without a status for a stream that fails mid-flight", async () => {
+    const refusal = new OpenAI.APIError(
+      undefined,
+      { message: "Too many requests to sonar" },
+      undefined,
+      new Headers(),
+    );
+    const create = jest.fn().mockImplementation(async function* () {
+      yield CONTENT_CHUNK;
+      throw refusal;
+    });
+
+    await expect(readAll(await streamedCreate(create))).rejects.toBe(refusal);
+    await flushPromises();
+
+    expect(wirePayload()).toMatchObject({
+      stopReason: "ERROR",
+      isStreamed: true,
+      errorReason: expect.stringContaining("Too many requests"),
+    });
+    expect(wirePayload()).not.toHaveProperty("errorCode");
+  });
+
+  it("sends no error reason when the user aborts the stream through its controller", async () => {
+    const controller = new AbortController();
+    const providerStream = new Stream(() => abortableChunks(controller.signal), controller);
+
+    const stream = await streamedCreate(jest.fn().mockResolvedValue(providerStream));
+    for await (const chunk of stream) {
+      void chunk;
+      stream.controller.abort();
+    }
+    await flushPromises();
+
+    expect(wirePayload()).toMatchObject({ stopReason: "CANCELLED", isStreamed: true });
+    expect(wirePayload()).not.toHaveProperty("errorReason");
+    expect(wirePayload()).not.toHaveProperty("errorCode");
   });
 
   it("sends no extra record when the returned stream is iterated again", async () => {
@@ -559,4 +645,38 @@ describe("Perplexity usage metadata placed inside the request", () => {
       expect(sendToRevenium).toHaveBeenCalledTimes(1);
     },
   );
+});
+
+describe("Perplexity chats the provider refuses", () => {
+  const rateLimited = () =>
+    OpenAI.APIError.generate(
+      429,
+      { error: { message: "Too many requests to sonar" } },
+      undefined,
+      new Headers(),
+    );
+
+  it("sends the status code and the provider's reason when a chat is rate limited", async () => {
+    const refusal = rateLimited();
+
+    await expect(
+      buildCompletions(jest.fn().mockRejectedValue(refusal)).create(CHAT_REQUEST),
+    ).rejects.toBe(refusal);
+    await flushPromises();
+
+    expect(wirePayload()).toMatchObject({
+      stopReason: "ERROR",
+      errorCode: 429,
+      errorReason: expect.stringContaining("Too many requests"),
+    });
+    expect(wirePayload()).not.toHaveProperty("billingSkipped");
+  });
+
+  it("sends neither an error code nor an error reason for a successful chat", async () => {
+    await meterChat(TOKEN_USAGE);
+
+    expect(wirePayload()).toMatchObject({ stopReason: "END", ...METERED_TOKENS });
+    expect(wirePayload()).not.toHaveProperty("errorCode");
+    expect(wirePayload()).not.toHaveProperty("errorReason");
+  });
 });

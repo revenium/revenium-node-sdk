@@ -8,10 +8,12 @@ import {
   executeWithMeteringCircuitBreaker,
   executeWithEnforcementCircuitBreaker,
   resetMeteringCircuitBreaker,
-  resetEnforcementCircuitBreaker,
+  resetEnforcementCircuitBreakers,
 } from "../../../src/_core/resilience/circuit-breaker";
 import { HttpError } from "../../../src/_core/resilience/retry";
 import { CircuitBreakerOpenError } from "../../../src/_core/resilience/error-handler";
+
+const SCOPE_KEY = "scope-a";
 
 const testConfig: CircuitBreakerConfig = {
   failureThreshold: 3,
@@ -23,7 +25,7 @@ const testConfig: CircuitBreakerConfig = {
 beforeEach(() => {
   jest.useFakeTimers();
   resetMeteringCircuitBreaker();
-  resetEnforcementCircuitBreaker();
+  resetEnforcementCircuitBreakers();
 });
 
 afterEach(() => {
@@ -215,13 +217,26 @@ describe("CircuitBreaker", () => {
 describe("named circuit breakers (metering / enforcement)", () => {
   it("getMeteringCircuitBreaker and getEnforcementCircuitBreaker return distinct instances", () => {
     const metering = getMeteringCircuitBreaker();
-    const enforcement = getEnforcementCircuitBreaker();
+    const enforcement = getEnforcementCircuitBreaker(SCOPE_KEY);
     expect(metering).not.toBe(enforcement);
   });
 
-  it("each named breaker is a stable singleton across calls", () => {
+  it("each named breaker is stable across calls", () => {
     expect(getMeteringCircuitBreaker()).toBe(getMeteringCircuitBreaker());
-    expect(getEnforcementCircuitBreaker()).toBe(getEnforcementCircuitBreaker());
+    expect(getEnforcementCircuitBreaker(SCOPE_KEY)).toBe(getEnforcementCircuitBreaker(SCOPE_KEY));
+  });
+
+  it("an enforcement breaker opened by one scope leaves another scope's closed", async () => {
+    for (let i = 0; i < 12; i++) {
+      await executeWithEnforcementCircuitBreaker(SCOPE_KEY, () =>
+        Promise.reject(new Error("enforcement 503")),
+      ).catch(() => {});
+    }
+
+    expect(getEnforcementCircuitBreaker(SCOPE_KEY).getState()).toBe(CircuitState.OPEN);
+    await expect(
+      executeWithEnforcementCircuitBreaker("scope-b", () => Promise.resolve("rules")),
+    ).resolves.toBe("rules");
   });
 
   it("metering breaker trips OPEN without affecting enforcement breaker", async () => {
@@ -232,17 +247,17 @@ describe("named circuit breakers (metering / enforcement)", () => {
       ).catch(() => {});
     }
     expect(getMeteringCircuitBreaker().getState()).toBe(CircuitState.OPEN);
-    expect(getEnforcementCircuitBreaker().getState()).toBe(CircuitState.CLOSED);
+    expect(getEnforcementCircuitBreaker(SCOPE_KEY).getState()).toBe(CircuitState.CLOSED);
   });
 
   it("enforcement breaker trips OPEN without affecting metering breaker", async () => {
     const enforcementFailures = 12;
     for (let i = 0; i < enforcementFailures; i++) {
-      await executeWithEnforcementCircuitBreaker(() =>
+      await executeWithEnforcementCircuitBreaker(SCOPE_KEY, () =>
         Promise.reject(new Error("enforcement 503")),
       ).catch(() => {});
     }
-    expect(getEnforcementCircuitBreaker().getState()).toBe(CircuitState.OPEN);
+    expect(getEnforcementCircuitBreaker(SCOPE_KEY).getState()).toBe(CircuitState.OPEN);
     expect(getMeteringCircuitBreaker().getState()).toBe(CircuitState.CLOSED);
   });
 
@@ -303,16 +318,16 @@ describe("named circuit breakers (metering / enforcement)", () => {
   it("resetMeteringCircuitBreaker leaves enforcement breaker untouched", async () => {
     for (let i = 0; i < 12; i++) {
       await executeWithMeteringCircuitBreaker(() => Promise.reject(new Error("m"))).catch(() => {});
-      await executeWithEnforcementCircuitBreaker(() => Promise.reject(new Error("e"))).catch(
-        () => {},
-      );
+      await executeWithEnforcementCircuitBreaker(SCOPE_KEY, () =>
+        Promise.reject(new Error("e")),
+      ).catch(() => {});
     }
     expect(getMeteringCircuitBreaker().getState()).toBe(CircuitState.OPEN);
-    expect(getEnforcementCircuitBreaker().getState()).toBe(CircuitState.OPEN);
+    expect(getEnforcementCircuitBreaker(SCOPE_KEY).getState()).toBe(CircuitState.OPEN);
 
     resetMeteringCircuitBreaker();
 
     expect(getMeteringCircuitBreaker().getState()).toBe(CircuitState.CLOSED);
-    expect(getEnforcementCircuitBreaker().getState()).toBe(CircuitState.OPEN);
+    expect(getEnforcementCircuitBreaker(SCOPE_KEY).getState()).toBe(CircuitState.OPEN);
   });
 });

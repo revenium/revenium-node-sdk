@@ -33,7 +33,8 @@ function safeCompare(a: string, b: string): boolean {
 export function verifySignature(opts: VerifySignatureOptions): boolean {
   const toleranceSeconds = opts.toleranceSeconds ?? DEFAULT_TOLERANCE_SECONDS;
 
-  if (opts.secrets.length === 0) return false;
+  const nonBlankSecrets = opts.secrets.filter((secret) => secret.trim() !== "");
+  if (nonBlankSecrets.length === 0) return false;
 
   const signatures = parseSignatures(opts.signatureHeader);
   if (signatures.length === 0) return false;
@@ -51,7 +52,7 @@ export function verifySignature(opts: VerifySignatureOptions): boolean {
     bodyBuffer,
   ]);
 
-  for (const secret of opts.secrets) {
+  for (const secret of nonBlankSecrets) {
     const expected = computeHmac(secret, signedPayload);
     for (const sig of signatures) {
       if (safeCompare(expected, sig)) return true;

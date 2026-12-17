@@ -1,7 +1,6 @@
 import { AsyncLocalStorage } from "async_hooks";
-import { getConfig, getLogger } from "../config/manager.js";
-import { ENV_VARS } from "../constants.js";
-import { reportJobOutcome, amendJobOutcome } from "./job-api-client.js";
+import { getLogger } from "../config/manager.js";
+import { reportJobOutcome, amendJobOutcome, resolveJobTeamId } from "./job-api-client.js";
 import type { JobOutcome, JobOutcomeAmendment, JobResource } from "../types/jobs.js";
 
 export interface JobContextData {
@@ -54,7 +53,7 @@ export class JobContext {
     this.name = options.name;
     this.type = options.type;
     this.version = options.version;
-    this.teamId = this.resolveTeamId(options.teamId);
+    this.teamId = resolveJobTeamId(options.teamId);
   }
 
   start(): void {
@@ -92,19 +91,5 @@ export class JobContext {
     if (this.type) data.agenticJobType = this.type;
     if (this.version) data.agenticJobVersion = this.version;
     return data;
-  }
-
-  private resolveTeamId(paramTeamId?: string): string {
-    if (paramTeamId) return paramTeamId;
-
-    const config = getConfig();
-    if (config?.reveniumTeamId) return config.reveniumTeamId;
-
-    const envTeamId = process.env[ENV_VARS.TEAM_ID];
-    if (envTeamId) return envTeamId;
-
-    throw new Error(
-      "teamId is required: provide it as a parameter, set it in config, or set REVENIUM_TEAM_ID environment variable",
-    );
   }
 }

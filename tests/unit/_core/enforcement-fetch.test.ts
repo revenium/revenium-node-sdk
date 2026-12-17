@@ -6,24 +6,28 @@ import {
   setLogger,
 } from "../../../src/_core/config/manager";
 import { runWithCallConfig } from "../../../src/_core/config/call-config";
-import { ENFORCEMENT_CONFIG, ENV_VARS } from "../../../src/_core/constants";
+import { CIRCUIT_BREAKER_CONFIG, ENFORCEMENT_CONFIG, ENV_VARS } from "../../../src/_core/constants";
 import {
+  ruleScopeOf,
   startEnforcementPolling,
   stopEnforcementPolling,
+  waitForInitialRules,
 } from "../../../src/_core/enforcement/engine";
 import { getRules, getSnapshot } from "../../../src/_core/enforcement/cache";
-import { enforcePreCallRules } from "../../../src/_core/enforcement/evaluator";
+import { enforceCostControls, enforcePreCallRules } from "../../../src/_core/enforcement/evaluator";
 import { applyMeteringReply } from "../../../src/_core/enforcement/metering-blocks";
 import { CostLimitExceeded } from "../../../src/_core/resilience/error-handler";
 import {
   CircuitState,
   getEnforcementCircuitBreaker,
-  resetEnforcementCircuitBreaker,
+  resetEnforcementCircuitBreakers,
 } from "../../../src/_core/resilience/circuit-breaker";
-import type { Logger } from "../../../src/_core/types/index";
+import type { Logger, ReveniumConfig } from "../../../src/_core/types/index";
 
 const TEAM_ID = "Ol3wbl";
-const EXPECTED_URL = `https://api.revenium.ai/profitstream/v2/api/ai/enforcement-rules/${TEAM_ID}`;
+const rulesUrlOf = (teamId: string) =>
+  `https://api.revenium.ai/profitstream/v2/api/ai/enforcement-rules/${teamId}`;
+const EXPECTED_URL = rulesUrlOf(TEAM_ID);
 
 function buildRule(ruleId: number) {
   return {
@@ -61,7 +65,7 @@ describe("enforcement rules fetch", () => {
     delete process.env[ENV_VARS.ENFORCEMENT_BASE_URL];
 
     resetConfig();
-    resetEnforcementCircuitBreaker();
+    resetEnforcementCircuitBreakers();
     initializeConfig();
 
     warn = jest.fn();
@@ -77,7 +81,7 @@ describe("enforcement rules fetch", () => {
   afterEach(() => {
     stopEnforcementPolling();
     resetConfig();
-    resetEnforcementCircuitBreaker();
+    resetEnforcementCircuitBreakers();
     jest.useRealTimers();
     jest.restoreAllMocks();
     delete process.env[ENV_VARS.REVENIUM_API_KEY];
@@ -90,14 +94,23 @@ describe("enforcement rules fetch", () => {
     await jest.advanceTimersByTimeAsync(ENFORCEMENT_CONFIG.DEFAULT_POLL_INTERVAL);
   }
 
+  function configuredScopeKey(): string {
+    return ruleScopeOf(getConfig())!.key;
+  }
+
   it("requests the served enforcement address with README-only configuration", async () => {
     fetchMock.mockResolvedValue(respondWith(200, { rules: [buildRule(1), buildRule(2)] }));
 
     startEnforcementPolling();
     await jest.advanceTimersByTimeAsync(0);
 
-    expect(fetchMock).toHaveBeenCalledWith(EXPECTED_URL, expect.anything());
-    expect(getRules()).toHaveLength(2);
+    expect(fetchMock).toHaveBeenCalledWith(
+      EXPECTED_URL,
+      expect.objectContaining({
+        headers: { Accept: "application/json", "x-api-key": "hak_test" },
+      }),
+    );
+    expect(getRules(configuredScopeKey())).toHaveLength(2);
   });
 
   it("warns that provider calls pass through when no team id is configured", async () => {
@@ -121,7 +134,7 @@ describe("enforcement rules fetch", () => {
     await jest.advanceTimersByTimeAsync(0);
 
     expect(fetchMock).toHaveBeenCalledWith(EXPECTED_URL, expect.anything());
-    expect(getRules()).toHaveLength(0);
+    expect(getRules(configuredScopeKey())).toHaveLength(0);
     expect(warn).not.toHaveBeenCalled();
   });
 
@@ -130,7 +143,7 @@ describe("enforcement rules fetch", () => {
 
     startEnforcementPolling();
     await jest.advanceTimersByTimeAsync(0);
-    expect(getRules()).toHaveLength(1);
+    expect(getRules(configuredScopeKey())).toHaveLength(1);
 
     fetchMock.mockResolvedValue(respondWith(404));
     await pollOnce();
@@ -140,8 +153,8 @@ describe("enforcement rules fetch", () => {
     for (const call of warn.mock.calls) {
       expect(call[1]).toMatchObject({ url: EXPECTED_URL, status: 404 });
     }
-    expect(getRules()).toHaveLength(1);
-    expect(getEnforcementCircuitBreaker().getState()).toBe(CircuitState.CLOSED);
+    expect(getRules(configuredScopeKey())).toHaveLength(1);
+    expect(getEnforcementCircuitBreaker(configuredScopeKey()).getState()).toBe(CircuitState.CLOSED);
   });
 
   it("warns that cached rules stay in use when a 403 follows a successful poll", async () => {
@@ -190,7 +203,7 @@ describe("enforcement rules fetch", () => {
   it("stops applying cached rules once they are older than MAX_RULE_AGE while refreshes fail", async () => {
     await outliveRulesWhileRefreshesFail();
 
-    expect(getSnapshot().rules).toHaveLength(0);
+    expect(getSnapshot(configuredScopeKey()).rules).toHaveLength(0);
     expect(() => enforcePreCallRules({})).not.toThrow();
   });
 
@@ -223,6 +236,41 @@ describe("enforcement rules fetch", () => {
       expect.stringContaining("provider calls pass through"),
       expect.objectContaining({ status: 401 }),
     );
+    expect(warn).toHaveBeenCalledWith(
+      expect.stringContaining("reveniumTeamId"),
+      expect.objectContaining({ status: 401 }),
+    );
+  });
+
+  it("ignores rules that arrive after polling stopped", async () => {
+    let answerFetch: (response: Response) => void = () => {};
+    fetchMock.mockReturnValueOnce(new Promise<Response>((resolve) => (answerFetch = resolve)));
+    startEnforcementPolling();
+    await jest.advanceTimersByTimeAsync(0);
+    const scopeKey = configuredScopeKey();
+
+    stopEnforcementPolling();
+    answerFetch(respondWith(200, { rules: [buildRule(1)] }));
+    await jest.advanceTimersByTimeAsync(0);
+
+    expect(getRules(scopeKey)).toHaveLength(0);
+  });
+
+  it("refetches on configure only after the scope's pending fetch, so the newer rules win", async () => {
+    const answers: Array<(response: Response) => void> = [];
+    fetchMock.mockImplementation(() => new Promise<Response>((resolve) => answers.push(resolve)));
+    startEnforcementPolling();
+    startEnforcementPolling();
+    await jest.advanceTimersByTimeAsync(0);
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+
+    answers[0](respondWith(204));
+    await jest.advanceTimersByTimeAsync(0);
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+
+    answers[1](respondWith(200, { rules: [buildRule(1)] }));
+    await jest.advanceTimersByTimeAsync(0);
+    expect(getRules(configuredScopeKey())).toHaveLength(1);
   });
 
   it("backs off polling for the Retry-After window on 429", async () => {
@@ -337,7 +385,307 @@ describe("enforcement rules fetch", () => {
       expect.stringContaining("Enforcement rules fetch failed"),
       expect.objectContaining({ error: expect.stringContaining("408") }),
     );
-    expect(getEnforcementCircuitBreaker().getStats().failureCount).toBe(1);
+    expect(getEnforcementCircuitBreaker(configuredScopeKey()).getStats().failureCount).toBe(1);
+  });
+
+  describe("rows a cost control carries that this SDK cannot evaluate", () => {
+    async function serveRuleWithFilters(
+      filters: unknown,
+      overrides: Record<string, unknown> = {},
+    ): Promise<void> {
+      fetchMock.mockResolvedValue(
+        respondWith(200, { rules: [{ ...buildRule(1), filters, ...overrides }] }),
+      );
+      startEnforcementPolling();
+      await jest.advanceTimersByTimeAsync(0);
+    }
+
+    it("names the cost control and the rows it cannot evaluate", async () => {
+      await serveRuleWithFilters([
+        { dimension: "MODEL", operator: "IS", value: "gpt-4o", values: [] },
+        { dimension: "COST_CENTRE", operator: "IS", value: "eu", values: [] },
+      ]);
+
+      expect(warn).toHaveBeenCalledWith(expect.stringContaining("cannot evaluate"), {
+        ruleId: 1,
+        filters: [{ dimension: "COST_CENTRE", operator: "IS" }],
+      });
+    });
+
+    it("names the dimension of a row whose value it could not read", async () => {
+      await serveRuleWithFilters([{ dimension: "MODEL", operator: "IS", value: 42 }], {
+        ruleId: 11,
+      });
+
+      expect(warn).toHaveBeenCalledWith(expect.stringContaining("cannot evaluate"), {
+        ruleId: 11,
+        filters: [{ dimension: "MODEL", operator: "IS" }],
+      });
+    });
+
+    it("stays quiet on a DEPARTMENT row the server resolves on a department block", async () => {
+      await serveRuleWithFilters(
+        [{ dimension: "DEPARTMENT", operator: "IS", value: "173", values: [] }],
+        { ruleId: 12, departmentId: 173 },
+      );
+
+      expect(warn).not.toHaveBeenCalled();
+    });
+
+    it("reports a DEPARTMENT row on a rule no department block resolves", async () => {
+      await serveRuleWithFilters(
+        [{ dimension: "DEPARTMENT", operator: "IS", value: "173", values: [] }],
+        { ruleId: 13 },
+      );
+
+      expect(warn).toHaveBeenCalledWith(expect.stringContaining("cannot evaluate"), {
+        ruleId: 13,
+        filters: [{ dimension: "DEPARTMENT", operator: "IS" }],
+      });
+    });
+
+    it("reports a DEPARTMENT row on a grouped rule, which the per-person path evaluates", async () => {
+      await serveRuleWithFilters(
+        [{ dimension: "DEPARTMENT", operator: "IN", value: "173", values: [] }],
+        { ruleId: 14, departmentId: 173, groupBy: "SUBSCRIBER" },
+      );
+
+      expect(warn).toHaveBeenCalledWith(expect.stringContaining("cannot evaluate"), {
+        ruleId: 14,
+        filters: [{ dimension: "DEPARTMENT", operator: "IN" }],
+      });
+    });
+
+    it("warns once while the cost control keeps the same unevaluable rows", async () => {
+      await serveRuleWithFilters(
+        [{ dimension: "COST_CENTRE", operator: "CONTAINS", value: "eu", values: [] }],
+        { ruleId: 15 },
+      );
+      await pollOnce();
+
+      expect(fetchMock).toHaveBeenCalledTimes(2);
+      expect(warn).toHaveBeenCalledTimes(1);
+    });
+  });
+
+  describe("with two Revenium organizations in one process", () => {
+    const orgA: ReveniumConfig = {
+      reveniumApiKey: "hak_org_A",
+      reveniumBaseUrl: "https://api.revenium.ai",
+      reveniumTeamId: "TA",
+    };
+    const orgB: ReveniumConfig = { ...orgA, reveniumApiKey: "hak_org_B", reveniumTeamId: "TB" };
+
+    function configure(org: ReveniumConfig): void {
+      setConfig(org);
+      startEnforcementPolling();
+    }
+
+    function rulesRequestsFor(org: ReveniumConfig): unknown[] {
+      return fetchMock.mock.calls.filter(
+        ([url, init]) =>
+          url === rulesUrlOf(org.reveniumTeamId!) &&
+          init.headers["x-api-key"] === org.reveniumApiKey,
+      );
+    }
+
+    function serveRulesByKey(rulesByKey: Record<string, unknown>): void {
+      fetchMock.mockImplementation((_url: string, init: RequestInit) =>
+        Promise.resolve(
+          respondWith(200, rulesByKey[(init.headers as Record<string, string>)["x-api-key"]]),
+        ),
+      );
+    }
+
+    async function configureBoth(): Promise<void> {
+      configure(orgA);
+      configure(orgB);
+      await jest.advanceTimersByTimeAsync(0);
+    }
+
+    it("keeps polling every configured organization with its own key", async () => {
+      fetchMock.mockResolvedValue(respondWith(204));
+      await configureBoth();
+      fetchMock.mockClear();
+
+      await pollOnce();
+      await pollOnce();
+
+      expect(rulesRequestsFor(orgA)).toHaveLength(2);
+      expect(rulesRequestsFor(orgB)).toHaveLength(2);
+      expect(fetchMock).toHaveBeenCalledTimes(4);
+    });
+
+    it("stops polling an organization no call uses once its rules would have expired", async () => {
+      fetchMock.mockResolvedValue(respondWith(200, { rules: [buildRule(1)] }));
+      await configureBoth();
+
+      await jest.advanceTimersByTimeAsync(
+        ENFORCEMENT_CONFIG.MAX_RULE_AGE + ENFORCEMENT_CONFIG.DEFAULT_POLL_INTERVAL,
+      );
+      fetchMock.mockClear();
+      await pollOnce();
+      await pollOnce();
+
+      expect(rulesRequestsFor(orgA)).toHaveLength(0);
+      expect(getRules(ruleScopeOf(orgA)!.key)).toHaveLength(0);
+      expect(rulesRequestsFor(orgB)).toHaveLength(2);
+      expect(getRules(ruleScopeOf(orgB)!.key)).toHaveLength(1);
+    });
+
+    it("keeps polling an organization while its calls keep using it", async () => {
+      fetchMock.mockResolvedValue(respondWith(204));
+      await configureBoth();
+
+      const pollsPastRuleAge =
+        ENFORCEMENT_CONFIG.MAX_RULE_AGE / ENFORCEMENT_CONFIG.DEFAULT_POLL_INTERVAL + 2;
+      for (let poll = 0; poll < pollsPastRuleAge; poll++) {
+        await runWithCallConfig(orgA, () => waitForInitialRules());
+        await pollOnce();
+      }
+      fetchMock.mockClear();
+      await pollOnce();
+
+      expect(rulesRequestsFor(orgA)).toHaveLength(1);
+      expect(rulesRequestsFor(orgB)).toHaveLength(1);
+    });
+
+    it("polls an organization again from the first call after it stopped", async () => {
+      fetchMock.mockResolvedValue(respondWith(200, { rules: [buildRule(1)] }));
+      await configureBoth();
+      await jest.advanceTimersByTimeAsync(
+        ENFORCEMENT_CONFIG.MAX_RULE_AGE + ENFORCEMENT_CONFIG.DEFAULT_POLL_INTERVAL,
+      );
+      fetchMock.mockClear();
+
+      await runWithCallConfig(orgA, () => waitForInitialRules());
+      await pollOnce();
+
+      expect(rulesRequestsFor(orgA)).toHaveLength(2);
+      expect(getRules(ruleScopeOf(orgA)!.key)).toHaveLength(1);
+    });
+
+    it("registers an organization the first call runs under and waits for its rules", async () => {
+      const orgC: ReveniumConfig = { ...orgA, reveniumApiKey: "hak_org_C", reveniumTeamId: "TC" };
+      fetchMock.mockResolvedValue(respondWith(204));
+      configure(orgA);
+      await jest.advanceTimersByTimeAsync(0);
+      fetchMock.mockClear();
+
+      let answerFetch: (response: Response) => void = () => {};
+      fetchMock.mockReturnValueOnce(new Promise<Response>((resolve) => (answerFetch = resolve)));
+      let loaded = false;
+      const ready = runWithCallConfig(orgC, () => waitForInitialRules()).then(() => {
+        loaded = true;
+      });
+      await jest.advanceTimersByTimeAsync(0);
+
+      expect(rulesRequestsFor(orgC)).toHaveLength(1);
+      expect(fetchMock).toHaveBeenCalledTimes(1);
+      expect(loaded).toBe(false);
+
+      answerFetch(respondWith(200, { rules: [buildRule(1)] }));
+      await ready;
+      expect(getRules(ruleScopeOf(orgC)!.key)).toHaveLength(1);
+    });
+
+    it("stopping clears every organization", async () => {
+      const rulesByKey: Record<string, unknown> = {
+        [orgA.reveniumApiKey]: { rules: [buildRule(1)] },
+        [orgB.reveniumApiKey]: { rules: [buildRule(2), buildRule(3)] },
+      };
+      serveRulesByKey(rulesByKey);
+      await configureBoth();
+      expect(getRules(ruleScopeOf(orgA)!.key)).toHaveLength(1);
+      expect(getRules(ruleScopeOf(orgB)!.key)).toHaveLength(2);
+
+      stopEnforcementPolling();
+
+      expect(jest.getTimerCount()).toBe(0);
+      expect(getRules(ruleScopeOf(orgA)!.key)).toHaveLength(0);
+      expect(getRules(ruleScopeOf(orgB)!.key)).toHaveLength(0);
+    });
+
+    it("loads a healthy organization's rules after other organizations' hosts fail", async () => {
+      const failingOrgs = Array.from(
+        { length: CIRCUIT_BREAKER_CONFIG.FAILURE_THRESHOLD },
+        (_, index): ReveniumConfig => ({
+          ...orgA,
+          reveniumApiKey: `hak_failing_${index}`,
+          reveniumTeamId: `TF${index}`,
+        }),
+      );
+      fetchMock.mockImplementation((_url: string, init: RequestInit) =>
+        Promise.resolve(
+          (init.headers as Record<string, string>)["x-api-key"].startsWith("hak_failing")
+            ? respondWith(500)
+            : respondWith(200, { rules: [buildRule(1)] }),
+        ),
+      );
+      startEnforcementPolling();
+      await jest.advanceTimersByTimeAsync(0);
+      for (const org of failingOrgs) {
+        await runWithCallConfig(org, () => waitForInitialRules());
+      }
+
+      await expect(runWithCallConfig(orgB, () => enforceCostControls({}))).rejects.toThrow(
+        CostLimitExceeded,
+      );
+    });
+
+    it("checks a call against the organization it started under when the process is reconfigured while its rules load", async () => {
+      fetchMock.mockResolvedValue(respondWith(204));
+      configure(orgB);
+      await jest.advanceTimersByTimeAsync(0);
+
+      let answerFetch: (response: Response) => void = () => {};
+      fetchMock.mockReturnValueOnce(new Promise<Response>((resolve) => (answerFetch = resolve)));
+      setConfig(orgA);
+      const call = enforceCostControls({});
+      setConfig(orgB);
+      answerFetch(respondWith(200, { rules: [buildRule(1)] }));
+
+      await expect(call).rejects.toThrow(CostLimitExceeded);
+    });
+
+    it("starts loading an organization's rules from a call that does not wait for them", async () => {
+      const orgC: ReveniumConfig = { ...orgA, reveniumApiKey: "hak_org_C", reveniumTeamId: "TC" };
+      fetchMock.mockResolvedValue(respondWith(200, { rules: [buildRule(1)] }));
+      configure(orgA);
+      await jest.advanceTimersByTimeAsync(0);
+      fetchMock.mockClear();
+
+      expect(() => runWithCallConfig(orgC, () => enforcePreCallRules({}))).not.toThrow();
+      await jest.advanceTimersByTimeAsync(0);
+
+      expect(rulesRequestsFor(orgC)).toHaveLength(1);
+      expect(() => runWithCallConfig(orgC, () => enforcePreCallRules({}))).toThrow(
+        CostLimitExceeded,
+      );
+    });
+
+    it("warns each organization once about rows it cannot evaluate across three polls", async () => {
+      const unevaluableRule = (ruleId: number) => ({
+        ...buildRule(ruleId),
+        filters: [{ dimension: "COST_CENTRE", operator: "IS", value: "eu", values: [] }],
+      });
+      const rulesByKey: Record<string, unknown> = {
+        [orgA.reveniumApiKey]: { rules: [unevaluableRule(15), unevaluableRule(16)] },
+        [orgB.reveniumApiKey]: { rules: [unevaluableRule(15), unevaluableRule(17)] },
+      };
+      serveRulesByKey(rulesByKey);
+
+      await configureBoth();
+      await pollOnce();
+      await pollOnce();
+
+      const warnedRuleIds = warn.mock.calls
+        .filter(([message]) => String(message).includes("cannot evaluate"))
+        .map(([, context]) => context.ruleId);
+      expect(rulesRequestsFor(orgA)).toHaveLength(3);
+      expect(rulesRequestsFor(orgB)).toHaveLength(3);
+      expect(warnedRuleIds.sort()).toEqual([15, 15, 16, 17]);
+    });
   });
 
   it("keeps 5xx failures on the breaker when a 4xx follows", async () => {
@@ -345,12 +693,12 @@ describe("enforcement rules fetch", () => {
 
     startEnforcementPolling();
     await jest.advanceTimersByTimeAsync(0);
-    expect(getEnforcementCircuitBreaker().getStats().failureCount).toBe(1);
+    expect(getEnforcementCircuitBreaker(configuredScopeKey()).getStats().failureCount).toBe(1);
 
     fetchMock.mockResolvedValue(respondWith(404));
     await pollOnce();
 
-    expect(getEnforcementCircuitBreaker().getStats().failureCount).toBe(1);
+    expect(getEnforcementCircuitBreaker(configuredScopeKey()).getStats().failureCount).toBe(1);
   });
 
   describe("a block reported on a metering reply", () => {
@@ -421,7 +769,7 @@ describe("enforcement rules fetch", () => {
       answerFetch(respondWith(200, { rules: [stubCap(false)] }));
       await jest.advanceTimersByTimeAsync(0);
 
-      expect(getRules()).toHaveLength(1);
+      expect(getRules(configuredScopeKey())).toHaveLength(1);
       expect(() => enforcePreCallRules(scope)).toThrow("Daily cap reached");
     });
 
