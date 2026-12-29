@@ -24,6 +24,21 @@ async function flushPromises(): Promise<void> {
   await new Promise((resolve) => setImmediate(resolve));
 }
 
+const MESSAGE_ITEM = { type: "message" };
+const FUNCTION_CALL_ITEM = {
+  type: "function_call",
+  call_id: "call_1",
+  name: "get_weather",
+  arguments: "{}",
+};
+const CUSTOM_TOOL_CALL_ITEM = {
+  type: "custom_tool_call",
+  call_id: "call_2",
+  name: "run_query",
+  input: "select 1",
+};
+const WEB_SEARCH_CALL_ITEM = { type: "web_search_call" };
+
 describe("mapResponsesStatusToStopReason", () => {
   it.each([
     ["completed", undefined, "stop"],
@@ -31,6 +46,7 @@ describe("mapResponsesStatusToStopReason", () => {
     ["incomplete", "max_messages", "completion_limit"],
     ["incomplete", "content_filter", "content_filter"],
     ["incomplete", "steered", "stop"],
+    ["incomplete", "reasoning_deadline_exceeded", "timeout"],
     ["incomplete", undefined, "stop"],
     ["incomplete", "some_future_reason", "stop"],
     ["failed", undefined, "error"],
@@ -41,6 +57,46 @@ describe("mapResponsesStatusToStopReason", () => {
   ])("maps status '%s' with reason '%s' to '%s'", (status, reason, expected) => {
     expect(mapResponsesStatusToStopReason(status, reason)).toBe(expected);
   });
+
+  it.each<[string, string, string, string | undefined, unknown[]]>([
+    ["completed", "a function call", "tool_calls", undefined, [FUNCTION_CALL_ITEM]],
+    ["completed", "a custom tool call", "tool_calls", undefined, [CUSTOM_TOOL_CALL_ITEM]],
+    [
+      "completed",
+      "text and a function call",
+      "tool_calls",
+      undefined,
+      [MESSAGE_ITEM, FUNCTION_CALL_ITEM],
+    ],
+    ["COMPLETED", "a function call", "tool_calls", undefined, [FUNCTION_CALL_ITEM]],
+    [
+      "completed",
+      "a web search call and text",
+      "stop",
+      undefined,
+      [WEB_SEARCH_CALL_ITEM, MESSAGE_ITEM],
+    ],
+    ["completed", "text only", "stop", undefined, [MESSAGE_ITEM]],
+    ["incomplete", "a function call", "length", "max_output_tokens", [FUNCTION_CALL_ITEM]],
+    ["failed", "a function call", "error", undefined, [FUNCTION_CALL_ITEM]],
+    ["cancelled", "a function call", "cancelled", undefined, [FUNCTION_CALL_ITEM]],
+  ])(
+    "maps a '%s' response whose output holds %s to '%s'",
+    (status, _held, expected, incompleteReason, output) => {
+      expect(mapResponsesStatusToStopReason(status, incompleteReason, undefined, output)).toBe(
+        expected,
+      );
+    },
+  );
+
+  it.each([[undefined], [null], ["text"], [{}], [[null]], [[{}]]])(
+    "reads an unusable output as no tool call: %j",
+    (output) => {
+      expect(mapResponsesStatusToStopReason("completed", undefined, undefined, output)).toBe(
+        "stop",
+      );
+    },
+  );
 
   it("returns null without warning when the status is absent", () => {
     const logger = { warn: jest.fn() };
@@ -60,10 +116,17 @@ describe("mapResponsesStatusToStopReason", () => {
     );
   });
 
-  it("does not warn on a completed response", () => {
+  it.each([
+    ["completed", undefined],
+    ["incomplete", "max_output_tokens"],
+    ["incomplete", "max_messages"],
+    ["incomplete", "content_filter"],
+    ["incomplete", "steered"],
+    ["incomplete", "reasoning_deadline_exceeded"],
+  ])("does not warn on a '%s' response with reason '%s'", (status, reason) => {
     const logger = { warn: jest.fn() };
 
-    mapResponsesStatusToStopReason("completed", undefined, logger);
+    mapResponsesStatusToStopReason(status, reason, logger);
 
     expect(logger.warn).not.toHaveBeenCalled();
   });
@@ -167,6 +230,7 @@ describe("ResponsesInterface stop reason metering", () => {
     ["incomplete", "max_output_tokens", "TOKEN_LIMIT"],
     ["incomplete", "max_messages", "COMPLETION_LIMIT"],
     ["incomplete", "content_filter", "CONTENT_FILTER"],
+    ["incomplete", "reasoning_deadline_exceeded", "TIMEOUT"],
     ["failed", undefined, "ERROR"],
   ];
 
@@ -213,6 +277,69 @@ describe("ResponsesInterface stop reason metering", () => {
       );
     },
   );
+
+  describe("when a completed output asks for a tool", () => {
+    const FIXED_NOW = 1767225600000;
+    const request = { model: "gpt-4o-mini", input: "hello" };
+
+    function buildAzureInterface(create: jest.Mock): InstanceType<typeof ResponsesInterface> {
+      return new ResponsesInterface({ responses: { create } } as any, createReveniumConfig(), {
+        provider: Provider.AZURE_OPENAI,
+        isAzure: true,
+      });
+    }
+
+    async function* streamOf(response: unknown) {
+      yield { type: "response.output_text.delta", delta: "hello" };
+      yield { type: "response.completed", response };
+    }
+
+    async function readStream(response: unknown, abandonAfterFinalEvent: boolean): Promise<void> {
+      const stream = await buildInterface(
+        jest.fn().mockResolvedValue(streamOf(response)),
+      ).createStreaming(request);
+      for await (const chunk of stream as AsyncIterable<{ type: string }>) {
+        if (abandonAfterFinalEvent && chunk.type === "response.completed") break;
+      }
+    }
+
+    async function recordOf(
+      call: (response: unknown) => Promise<unknown>,
+      output: unknown[],
+    ): Promise<unknown> {
+      jest.mocked(sendToRevenium).mockClear();
+      await call({ ...buildResponse("completed"), output });
+      await flushPromises();
+      expect(sendToRevenium).toHaveBeenCalledTimes(1);
+      return jest.mocked(sendToRevenium).mock.calls[0][0];
+    }
+
+    it.each<[string, (response: unknown) => Promise<unknown>]>([
+      [
+        "create",
+        (response) => buildInterface(jest.fn().mockResolvedValue(response)).create(request),
+      ],
+      ["createStreaming", (response) => readStream(response, false)],
+      ["createStreaming abandoned after its final event", (response) => readStream(response, true)],
+      [
+        "retrieve",
+        (response) =>
+          buildCollectingInterface(jest.fn().mockResolvedValue(response)).retrieve("resp-stop-001"),
+      ],
+      [
+        "Azure create",
+        (response) => buildAzureInterface(jest.fn().mockResolvedValue(response)).create(request),
+      ],
+    ])("changes only the stop reason of a %s call", async (_path, call) => {
+      jest.spyOn(Date, "now").mockReturnValue(FIXED_NOW);
+
+      const textRecord = await recordOf(call, [MESSAGE_ITEM]);
+      const toolRecord = await recordOf(call, [MESSAGE_ITEM, FUNCTION_CALL_ITEM]);
+
+      expect(textRecord).toHaveProperty("stopReason", "END");
+      expect(toolRecord).toStrictEqual({ ...(textRecord as object), stopReason: "END_SEQUENCE" });
+    });
+  });
 
   it("accumulates streamed text into the metered output when prompt capture is on", async () => {
     async function* stream() {
@@ -491,21 +618,25 @@ describe("ResponsesInterface stop reason metering", () => {
     expect(sendToRevenium).not.toHaveBeenCalled();
   });
 
-  it.each([
-    ["failed", "ERROR"],
-    ["cancelled", "CANCELLED"],
-  ])("records a collected '%s' background response as '%s'", async (status, expected) => {
-    const retrieve = jest.fn().mockResolvedValue({ id: "resp_stub", model: "gpt-4o-mini", status });
+  it.each<[string, string | undefined, string]>([
+    ["failed", undefined, "ERROR"],
+    ["cancelled", undefined, "CANCELLED"],
+    ["incomplete", "reasoning_deadline_exceeded", "TIMEOUT"],
+  ])(
+    "records a collected '%s' background response with reason '%s' as '%s'",
+    async (status, incompleteReason, expected) => {
+      const retrieve = jest.fn().mockResolvedValue(buildResponse(status, incompleteReason));
 
-    await buildCollectingInterface(retrieve).retrieve("resp_stub");
-    await flushPromises();
+      await buildCollectingInterface(retrieve).retrieve("resp_stub");
+      await flushPromises();
 
-    expect(sendToRevenium).toHaveBeenCalledTimes(1);
-    expect(sendToRevenium).toHaveBeenCalledWith(
-      expect.objectContaining({ stopReason: expected }),
-      undefined,
-    );
-  });
+      expect(sendToRevenium).toHaveBeenCalledTimes(1);
+      expect(sendToRevenium).toHaveBeenCalledWith(
+        expect.objectContaining({ stopReason: expected }),
+        undefined,
+      );
+    },
+  );
 
   it("does not meter when retrieve itself throws", async () => {
     const retrieve = jest.fn().mockRejectedValue(new Error("collection failure"));

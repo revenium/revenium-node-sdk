@@ -3,6 +3,7 @@ import { Stream } from "openai/core/streaming";
 import "../../../src/openai/openai-augmentation";
 import { createMockFetch, createReveniumConfig } from "../../helpers/fixtures";
 import type { UsageMetadata } from "../../../src/_core/types/index";
+import type { ProviderInfo } from "../../../src/openai/provider-detection";
 
 jest.mock("../../../src/_core/metering/api-client", () => ({
   sendToRevenium: jest.fn().mockResolvedValue(undefined),
@@ -35,6 +36,12 @@ async function flushPromises(): Promise<void> {
 
 function openAIClient(client: Record<string, unknown>): OpenAI {
   return client as unknown as OpenAI;
+}
+
+function installWarnSpy(): jest.Mock {
+  const warn = jest.fn();
+  setLogger({ ...defaultLogger, warn });
+  return warn;
 }
 
 beforeEach(async () => {
@@ -75,24 +82,40 @@ afterEach(() => {
 });
 
 describe("OpenAI chat metering", () => {
-  it("meters a non-streamed chat with the tokens the provider reported", async () => {
+  const chatUsageWithCacheWrite: OpenAI.CompletionUsage = {
+    prompt_tokens: 10000,
+    completion_tokens: 50,
+    total_tokens: 10050,
+    prompt_tokens_details: { cached_tokens: 4000, cache_write_tokens: 3000 },
+  };
+
+  async function meterChat(
+    usage: OpenAI.CompletionUsage,
+    providerInfo: ProviderInfo = { provider: Provider.OPENAI, isAzure: false },
+    chatCall: "create" | "parse" = "create",
+  ): Promise<void> {
     const create = jest.fn().mockResolvedValue({
       id: "chatcmpl-metering-001",
       model: "gpt-4.1-nano-2025-04-14",
       choices: [{ index: 0, message: { role: "assistant", content: "hi" }, finish_reason: "stop" }],
-      usage: { prompt_tokens: 15, completion_tokens: 5, total_tokens: 20 },
+      usage,
     });
     const completions = new CompletionsInterface(
       openAIClient({ chat: { completions: { create } } }),
       createReveniumConfig(),
-      { provider: Provider.OPENAI, isAzure: false },
+      providerInfo,
     );
 
-    await completions.create({
+    const request = {
       model: "gpt-4.1-nano",
-      messages: [{ role: "user", content: "hello" }],
-    });
+      messages: [{ role: "user" as const, content: "hello" }],
+    };
+    await (chatCall === "parse" ? completions.parse(request) : completions.create(request));
     await flushPromises();
+  }
+
+  it("meters a non-streamed chat with the tokens the provider reported", async () => {
+    await meterChat({ prompt_tokens: 15, completion_tokens: 5, total_tokens: 20 });
 
     expect(sendToRevenium).toHaveBeenCalledTimes(1);
     expect(sendToRevenium).toHaveBeenCalledWith(
@@ -107,6 +130,171 @@ describe("OpenAI chat metering", () => {
       }),
       expect.anything(),
     );
+  });
+
+  it("meters a non-streamed chat with the input less the cache write and the write as cache creation", async () => {
+    await meterChat(chatUsageWithCacheWrite);
+
+    expect(sendToRevenium).toHaveBeenCalledWith(
+      expect.objectContaining({
+        inputTokenCount: 7000,
+        cacheCreationTokenCount: 3000,
+        cacheReadTokenCount: 4000,
+        totalTokenCount: 10050,
+      }),
+      expect.anything(),
+    );
+    expect(jest.mocked(sendToRevenium).mock.calls[0][0].cacheCreation12hTokenCount).toBeUndefined();
+  });
+
+  it("meters chat.completions.parse with the input less the cache write and the write as cache creation", async () => {
+    await meterChat(chatUsageWithCacheWrite, undefined, "parse");
+
+    expect(sendToRevenium).toHaveBeenCalledWith(
+      expect.objectContaining({
+        inputTokenCount: 7000,
+        cacheCreationTokenCount: 3000,
+        cacheReadTokenCount: 4000,
+        totalTokenCount: 10050,
+      }),
+      expect.anything(),
+    );
+  });
+
+  it("meters an Azure OpenAI chat with the input less the cache write and the write as cache creation", async () => {
+    await meterChat(chatUsageWithCacheWrite, { provider: Provider.AZURE_OPENAI, isAzure: true });
+
+    expect(sendToRevenium).toHaveBeenCalledWith(
+      expect.objectContaining({
+        provider: "Azure",
+        inputTokenCount: 7000,
+        cacheCreationTokenCount: 3000,
+        cacheReadTokenCount: 4000,
+      }),
+      expect.anything(),
+    );
+  });
+
+  it("sends the chat input unchanged and warns once when the cache write exceeds the input", async () => {
+    const warn = installWarnSpy();
+
+    await meterChat({
+      prompt_tokens: 1000,
+      completion_tokens: 50,
+      total_tokens: 1050,
+      prompt_tokens_details: { cache_write_tokens: 2000 },
+    });
+
+    expect(sendToRevenium).toHaveBeenCalledWith(
+      expect.objectContaining({ inputTokenCount: 1000, cacheCreationTokenCount: 2000 }),
+      expect.anything(),
+    );
+    expect(warn).toHaveBeenCalledTimes(1);
+  });
+
+  describe("12-hour share of a cache write that LiteLLM reports", () => {
+    const written1500 = {
+      inputTokenCount: 500,
+      outputTokenCount: 10,
+      cacheCreationTokenCount: 1500,
+      cacheReadTokenCount: 0,
+      totalTokenCount: 2010,
+    };
+
+    const bridgedDetails = (share: unknown, thirtyMinute = 500) => ({
+      cache_creation_token_details: {
+        ephemeral_30m_input_tokens: thirtyMinute,
+        ephemeral_12h_input_tokens: share,
+      },
+    });
+
+    function bridgedUsage(extraDetails: object = {}, cacheWriteTokens = 1500) {
+      return {
+        prompt_tokens: 2000,
+        completion_tokens: 10,
+        total_tokens: 2010,
+        prompt_tokens_details: {
+          cached_tokens: 0,
+          cache_write_tokens: cacheWriteTokens,
+          ...extraDetails,
+        },
+      };
+    }
+
+    function sentRecord(): Record<string, unknown> {
+      expect(sendToRevenium).toHaveBeenCalledTimes(1);
+      return JSON.parse(JSON.stringify(jest.mocked(sendToRevenium).mock.calls[0][0]));
+    }
+
+    function sentCounts() {
+      return Object.fromEntries(
+        Object.entries(sentRecord()).filter(([key]) => key.endsWith("TokenCount")),
+      );
+    }
+
+    const meterBridged = (usage: object, providerInfo?: ProviderInfo): Promise<void> =>
+      meterChat(usage as OpenAI.CompletionUsage, providerInfo);
+
+    it.each([
+      [1000, 500],
+      [0, 1500],
+      [1500, 0],
+    ])("is reported when it is %p", async (share, thirtyMinute) => {
+      await meterBridged(bridgedUsage(bridgedDetails(share, thirtyMinute)));
+
+      expect(sentCounts()).toEqual({ ...written1500, cacheCreation12hTokenCount: share });
+    });
+
+    it.each([
+      ["1501", bridgedDetails(1501)],
+      ["-1", bridgedDetails(-1)],
+      ["1000.5", bridgedDetails(1000.5)],
+      ['the string "1000"', bridgedDetails("1000")],
+      ["null", bridgedDetails(null)],
+      [
+        "missing from the split",
+        { cache_creation_token_details: { ephemeral_30m_input_tokens: 500 } },
+      ],
+      ["in an empty split", { cache_creation_token_details: {} }],
+      ["in no split", {}],
+      [
+        "named as the Responses API names it",
+        { cache_write_tokens_details: { ttl_30m_tokens: 500, ttl_12h_tokens: 1000 } },
+      ],
+    ])("is left out when it is %s", async (_name, extraDetails) => {
+      await meterBridged(bridgedUsage(extraDetails));
+
+      expect(sentCounts()).toEqual(written1500);
+    });
+
+    it.each([[0], [1000]])("is left out when nothing was written and it is %p", async (share) => {
+      await meterBridged(bridgedUsage(bridgedDetails(share, 0), 0));
+
+      expect(sentCounts()).toEqual({
+        inputTokenCount: 2000,
+        outputTokenCount: 10,
+        cacheCreationTokenCount: 0,
+        cacheReadTokenCount: 0,
+        totalTokenCount: 2010,
+      });
+    });
+
+    it("changes only the 12-hour count of the record", async () => {
+      jest.spyOn(Date, "now").mockReturnValue(Date.UTC(2026, 0, 1));
+
+      await meterBridged(bridgedUsage());
+      const withoutSplit = sentRecord();
+      jest.mocked(sendToRevenium).mockClear();
+      await meterBridged(bridgedUsage(bridgedDetails(1000)));
+
+      expect(sentRecord()).toEqual({ ...withoutSplit, cacheCreation12hTokenCount: 1000 });
+    });
+
+    it("is left out of an Azure chat that reports no split", async () => {
+      await meterBridged(bridgedUsage(), { provider: Provider.AZURE_OPENAI, isAzure: true });
+
+      expect(sentCounts()).toEqual(written1500);
+    });
   });
 });
 
@@ -229,12 +417,6 @@ describe("OpenAI Decisions metering", () => {
         input_tokens_details: inputTokensDetails,
       },
     };
-  }
-
-  function installWarnSpy(): jest.Mock {
-    const warn = jest.fn();
-    setLogger({ ...defaultLogger, warn });
-    return warn;
   }
 
   it("meters a decision with the input less the cache write and its 12-hour share, keeping the cache read inside it", async () => {
@@ -509,6 +691,44 @@ describe("OpenAI structured outputs and Decisions through the Revenium client an
         outputTokenCount: 8,
         totalTokenCount: 48,
         cacheReadTokenCount: 16,
+      }),
+      expect.anything(),
+    );
+  });
+
+  it("meters a Responses parse that asks for a tool as END_SEQUENCE", async () => {
+    serveOpenAI({
+      ...parsedResponse(""),
+      output: [
+        {
+          type: "function_call",
+          id: "fc_1",
+          call_id: "call_1",
+          name: "get_weather",
+          arguments: "{}",
+          status: "completed",
+        },
+      ],
+    });
+
+    await reveniumClient()
+      .responses()
+      .parse({
+        model: "gpt-4o-mini",
+        input: "hello",
+        text: { format: answerFormat },
+      });
+    await flushPromises();
+
+    expect(sendToRevenium).toHaveBeenCalledTimes(1);
+    expect(sendToRevenium).toHaveBeenCalledWith(
+      expect.objectContaining({
+        transactionId: "resp-sdk-parse",
+        inputTokenCount: 40,
+        outputTokenCount: 8,
+        totalTokenCount: 48,
+        cacheReadTokenCount: 16,
+        stopReason: "END_SEQUENCE",
       }),
       expect.anything(),
     );
@@ -1292,6 +1512,59 @@ describe("OpenAI image, audio and embedding calls the provider rejects", () => {
   );
 });
 
+describe("OpenAI image edit top-level image fields", () => {
+  const SOURCE_TRANSACTION_ID = "img-src-1";
+
+  const edit = (provider: jest.Mock) =>
+    new ImagesInterface({ edit: provider } as unknown as OpenAI.Images, createReveniumConfig(), {
+      provider: Provider.OPENAI,
+      isAzure: false,
+    }).edit(
+      {
+        model: "dall-e-2",
+        image: {} as Uploadable,
+        prompt: "add a hat",
+        response_format: "b64_json",
+      },
+      { sourceTransactionId: SOURCE_TRANSACTION_ID },
+    );
+
+  async function sentRecord(): Promise<Record<string, unknown>> {
+    for (let tick = 0; tick < RECORD_SETTLE_TICKS; tick++) {
+      await flushPromises();
+    }
+    return jest.mocked(sendToRevenium).mock.calls[0][0] as unknown as Record<string, unknown>;
+  }
+
+  it("sends the source image, delivery format and source transaction of an edit", async () => {
+    await edit(jest.fn().mockResolvedValue({ data: [{ b64_json: "abc" }] }));
+
+    expect(await sentRecord()).toEqual(
+      expect.objectContaining({
+        operationType: "IMAGE",
+        operationSubtype: "edit",
+        sourceImageProvided: true,
+        format: "b64_json",
+        sourceTransactionId: SOURCE_TRANSACTION_ID,
+      }),
+    );
+  });
+
+  it("still reports the source image of an edit the provider rejects", async () => {
+    const providerError = new Error("Your request was rejected");
+
+    await expect(edit(jest.fn().mockRejectedValue(providerError))).rejects.toBe(providerError);
+
+    expect(await sentRecord()).toEqual(
+      expect.objectContaining({
+        stopReason: "ERROR",
+        sourceImageProvided: true,
+        actualImageCount: 0,
+      }),
+    );
+  });
+});
+
 describe("OpenAI media record environment defaults", () => {
   const MEDIA_ENV_KEYS = [
     "AWS_REGION",
@@ -1419,7 +1692,7 @@ describe("OpenAI media record environment defaults", () => {
     });
     jest.spyOn(global, "fetch").mockImplementation(async () => {
       await regionLookupAnswered;
-      return { text: async () => "us-west-2" } as Response;
+      return new Response("us-west-2");
     });
     const responseArrived = new Date("2026-10-29T12:00:00.000Z");
     jest.useFakeTimers({ doNotFake: ["setImmediate", "nextTick"], now: responseArrived });

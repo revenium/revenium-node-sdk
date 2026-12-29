@@ -129,6 +129,10 @@ type VideoOperationOutcome =
 
 type MeteredVideoExtra = Omit<VideoPayloadExtra, "failure">;
 
+function toMeteredImageResponse(predictions: any[]) {
+  return { data: predictions.map((prediction) => ({ revised_prompt: prediction?.prompt })) };
+}
+
 function extractVideoSamples(result: any): any[] {
   return result.videos ?? result.generatedSamples ?? result.predictions ?? [];
 }
@@ -225,7 +229,7 @@ export class VertexAIService {
     this.dispatch(
       buildImagePayload(
         subtype,
-        { data: predictions },
+        toMeteredImageResponse(predictions),
         request,
         startTime,
         Date.now() - startTime,

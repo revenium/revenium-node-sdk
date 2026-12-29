@@ -23,6 +23,14 @@ export type ImageOperationSubtype = (typeof IMAGE_OPERATION_SUBTYPES)[number];
 export type AudioOperationSubtype = (typeof AUDIO_OPERATION_SUBTYPES)[number];
 export type VideoOperationSubtype = (typeof VIDEO_OPERATION_SUBTYPES)[number];
 
+export const IMAGE_SUBTYPE_HAS_SOURCE_IMAGE: Readonly<Record<ImageOperationSubtype, boolean>> = {
+  generation: false,
+  edit: true,
+  variation: true,
+  upscale: true,
+  inpainting: true,
+};
+
 export type LegacyAudioOperationSubtype = "speech_synthesis" | "audio_generation";
 
 export const LEGACY_AUDIO_OPERATION_SUBTYPES: Readonly<
@@ -34,27 +42,61 @@ export const LEGACY_AUDIO_OPERATION_SUBTYPES: Readonly<
 
 export type AudioBillingUnit = "per_character" | "per_second" | "per_token";
 
-const AUDIO_BILLING_UNITS: Record<AudioOperationSubtype, AudioBillingUnit> = {
-  transcription: "per_second",
-  translation: "per_second",
-  synthesis: "per_second",
-  speech: "per_character",
-  tts: "per_character",
-  realtime: "per_second",
+const AUDIO_BILLING_UNITS_BY_PREFERENCE: Readonly<
+  Record<AudioOperationSubtype, readonly AudioBillingUnit[]>
+> = {
+  transcription: ["per_second", "per_token"],
+  translation: ["per_second", "per_token"],
+  synthesis: ["per_second", "per_token"],
+  speech: ["per_character", "per_second"],
+  tts: ["per_character", "per_second"],
+  realtime: ["per_second", "per_token"],
 };
 
-export function resolveAudioBillingUnit(
-  subtype: AudioOperationSubtype,
-  characterCount: number,
-  durationSeconds: number | undefined,
-  audioTokenCount = 0,
-): AudioBillingUnit {
-  const unit = AUDIO_BILLING_UNITS[subtype];
-  const measuredSeconds = durationSeconds ?? 0;
-  if (unit === "per_character") {
-    return characterCount === 0 && measuredSeconds > 0 ? "per_second" : unit;
+interface AudioMeasurement {
+  characterCount: number;
+  durationSeconds?: number;
+  audioTokenCount?: number;
+}
+
+function measuredQuantity(unit: AudioBillingUnit, measurement: AudioMeasurement): number {
+  switch (unit) {
+    case "per_character":
+      return measurement.characterCount;
+    case "per_second":
+      return measurement.durationSeconds ?? 0;
+    case "per_token":
+      return measurement.audioTokenCount ?? 0;
   }
-  return measuredSeconds === 0 && audioTokenCount > 0 ? "per_token" : unit;
+}
+
+export interface AudioBilling {
+  unit: AudioBillingUnit;
+  pricedSubtype: AudioOperationSubtype;
+}
+
+function findMeasuredUnit(
+  subtype: AudioOperationSubtype,
+  measurement: AudioMeasurement,
+): AudioBillingUnit | undefined {
+  return AUDIO_BILLING_UNITS_BY_PREFERENCE[subtype].find(
+    (unit) => measuredQuantity(unit, measurement) > 0,
+  );
+}
+
+export function resolveAudioBilling(
+  labeledSubtype: AudioOperationSubtype,
+  performedSubtype: AudioOperationSubtype,
+  measurement: AudioMeasurement,
+): AudioBilling {
+  const labeledUnit = findMeasuredUnit(labeledSubtype, measurement);
+  if (labeledUnit) return { unit: labeledUnit, pricedSubtype: labeledSubtype };
+  const performedUnit = findMeasuredUnit(performedSubtype, measurement);
+  if (performedUnit) return { unit: performedUnit, pricedSubtype: performedSubtype };
+  return {
+    unit: AUDIO_BILLING_UNITS_BY_PREFERENCE[labeledSubtype][0],
+    pricedSubtype: labeledSubtype,
+  };
 }
 
 export function toMeteringBillingUnit(unit: AudioBillingUnit): string {
@@ -88,7 +130,7 @@ function isLegacyAudioSubtype(subtype: string): subtype is LegacyAudioOperationS
   return subtype in LEGACY_AUDIO_OPERATION_SUBTYPES;
 }
 
-function toAcceptedAudioSubtype(
+export function toAcceptedAudioSubtype(
   subtype: AudioOperationSubtype | LegacyAudioOperationSubtype,
 ): AudioOperationSubtype {
   return isLegacyAudioSubtype(subtype) ? LEGACY_AUDIO_OPERATION_SUBTYPES[subtype] : subtype;

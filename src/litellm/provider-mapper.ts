@@ -131,7 +131,7 @@ export function extractModelSource(model: string): string {
 export function extractProvider(model: string): string {
   const prefix = extractProviderPrefix(model);
   if (prefix === AWS_BEDROCK_PREFIX) return PROVIDER_LABELS.AWS;
-  return resolveProviderPattern(model)?.displayName ?? (prefix || "Unknown");
+  return resolveProviderPattern(model)?.displayName ?? (prefix || PROVIDER_LABELS.UNKNOWN);
 }
 
 export function extractModelHost(model: string): ModelHost | undefined {

@@ -3,7 +3,13 @@ import { runInThisContext } from "node:vm";
 import type { GenerateContentResponseUsageMetadata, Part } from "@google/genai";
 import { tmpdir } from "os";
 import { dirname, join } from "path";
-import { ReveniumConfig, ReveniumPayload, OperationType } from "../../src/_core/types/index";
+import { inspect } from "util";
+import {
+  Logger,
+  ReveniumConfig,
+  ReveniumPayload,
+  OperationType,
+} from "../../src/_core/types/index";
 import { LiteLLMConfig } from "../../src/litellm/types";
 import { ENV_VARS } from "../../src/_core/constants";
 
@@ -129,6 +135,91 @@ export function createMockFetch(
     } as unknown as Response;
     return Promise.resolve(mockResponse);
   });
+}
+
+export function createHeaderCheckingFetch(): jest.Mock {
+  const respond = createMockFetch();
+  return jest.fn(async (url: string, init: RequestInit) => {
+    new Headers(init.headers);
+    return respond(url, init);
+  });
+}
+
+const FAKE_KEY_PARTS = {
+  "tenant part": "sampletenant",
+  "secret start": "orchard",
+  "secret end": "meadow",
+};
+
+export function keyWithInside(character: string): string {
+  const { "tenant part": tenant, "secret start": start, "secret end": end } = FAKE_KEY_PARTS;
+  return ["hak", tenant, `${start}${character}${end}`].join("_");
+}
+
+const MALFORMED_KEYS = {
+  "a line feed inside": () => keyWithInside("\n"),
+  "a space inside": () => keyWithInside(" "),
+  "an accented letter inside": () => keyWithInside("\u00e9"),
+  "a line feed inside and too short": () => ["hak", FAKE_KEY_PARTS["secret end"]].join("\n"),
+  "a line feed inside and a placeholder word": () =>
+    ["your", "api", "key", FAKE_KEY_PARTS["secret end"]].join("\n"),
+};
+
+export type MalformedKeyShape = keyof typeof MALFORMED_KEYS;
+
+export const MALFORMED_KEY_SHAPES = Object.keys(MALFORMED_KEYS) as MalformedKeyShape[];
+
+export function malformedKeyWith(shape: MalformedKeyShape): string {
+  return MALFORMED_KEYS[shape]();
+}
+
+export const ONE_NOT_RECORDED_WARNING = { warnings: 1, sayingNotRecorded: 1 };
+
+export function countWarnings(entries: unknown[][]): typeof ONE_NOT_RECORDED_WARNING {
+  const warnings = entries.filter(([level]) => level === "warn").map(([, text]) => String(text));
+  return {
+    warnings: warnings.length,
+    sayingNotRecorded: warnings.filter((text) => text.includes("usage is not being recorded"))
+      .length,
+  };
+}
+
+export function leakedKeyParts(...values: unknown[]): string[] {
+  const rendered = inspect(values, {
+    depth: null,
+    maxArrayLength: null,
+    maxStringLength: null,
+  });
+  return Object.entries(FAKE_KEY_PARTS)
+    .filter(([, text]) => rendered.includes(text))
+    .map(([name]) => name);
+}
+
+export async function captureFailure(run: () => unknown): Promise<Error | undefined> {
+  try {
+    await run();
+    return undefined;
+  } catch (error) {
+    return error as Error;
+  }
+}
+
+export function createRecordingLogger(): { logger: Logger; entries: unknown[][] } {
+  const entries: unknown[][] = [];
+  const recordAt =
+    (level: string) =>
+    (message: string, ...args: unknown[]): void => {
+      entries.push([level, message, ...args]);
+    };
+  return {
+    entries,
+    logger: {
+      debug: recordAt("debug"),
+      info: recordAt("info"),
+      warn: recordAt("warn"),
+      error: recordAt("error"),
+    },
+  };
 }
 
 export function createHungFetch(): jest.Mock {

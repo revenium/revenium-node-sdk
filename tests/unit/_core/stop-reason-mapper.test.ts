@@ -36,8 +36,10 @@ describe("mapStopReason", () => {
     ["canceled", "CANCELLED"],
     ["pause_turn", "END"],
     ["refusal", "ERROR"],
+    ["schema_enforcement_failed", "ERROR"],
     ["model_context_window_exceeded", "TOKEN_LIMIT"],
     ["compaction", "END"],
+    ["server_timeout", "TIMEOUT"],
   ])("maps '%s' to '%s'", (input, expected) => {
     expect(mapStopReason(input)).toBe(expected);
   });
@@ -60,9 +62,13 @@ describe("mapStopReason", () => {
     expect(mapStopReason(undefined)).toBe("END");
   });
 
-  it("maps the beta-only compaction reason without warning", () => {
+  it.each([
+    ["compaction", "END"],
+    ["schema_enforcement_failed", "ERROR"],
+    ["server_timeout", "TIMEOUT"],
+  ])("maps '%s' to '%s' without warning", (input, expected) => {
     const warn = jest.fn();
-    expect(mapStopReason("compaction", { warn })).toBe("END");
+    expect(mapStopReason(input, { warn })).toBe(expected);
     expect(warn).not.toHaveBeenCalled();
   });
 

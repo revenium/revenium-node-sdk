@@ -59,6 +59,11 @@ import {
 import { MeteredRequestLedger } from "../_core/metering/metered-request-ledger.js";
 import { isAsyncIterable, instrumentImageStream } from "./image-streaming.js";
 import { StreamingWrapper, type TrackUsageFn } from "./streaming.js";
+import { extractChatCompletionUsage, type OpenAIUsageCounts } from "./chat-usage.js";
+import {
+  inputWithoutCacheWrite,
+  twelveHourCacheWriteShare,
+} from "../_core/metering/cache-tokens.js";
 import { instrumentProviderStream, isStreamRequest } from "../_core/streaming/provider-stream.js";
 import { runProviderCall } from "../_core/metering/metering-context.js";
 import { runWithCallConfig } from "../_core/config/call-config.js";
@@ -107,27 +112,8 @@ function responseFailure(response: ResponsesAPIResult | null): unknown {
   return response?.error ?? undefined;
 }
 
-interface ResponsesUsageCounts {
-  promptTokens: number;
-  completionTokens: number;
-  totalTokens: number;
-  reasoningTokens?: number;
-  cachedTokens?: number;
-  cacheCreationTokens?: number;
-  cacheCreation12hTokens?: number;
+interface ResponsesUsageCounts extends OpenAIUsageCounts {
   actualServiceTier?: string;
-}
-
-function inputWithoutCacheWrite(inputTokens: number, cacheWriteTokens?: number): number {
-  if (!cacheWriteTokens || cacheWriteTokens <= 0) return inputTokens;
-  if (cacheWriteTokens > inputTokens) {
-    getLogger().warn("OpenAI cache-write tokens exceed input tokens, metering input unchanged", {
-      inputTokens,
-      cacheWriteTokens,
-    });
-    return inputTokens;
-  }
-  return inputTokens - cacheWriteTokens;
 }
 
 export function extractResponsesUsage(
@@ -143,7 +129,10 @@ export function extractResponsesUsage(
     reasoningTokens: usage.output_tokens_details?.reasoning_tokens,
     cachedTokens: usage.input_tokens_details?.cached_tokens ?? usage.cached_tokens,
     cacheCreationTokens: cacheWriteTokens,
-    cacheCreation12hTokens: usage.input_tokens_details?.cache_write_tokens_details?.ttl_12h_tokens,
+    cacheCreation12hTokens: twelveHourCacheWriteShare(
+      usage.input_tokens_details?.cache_write_tokens_details?.ttl_12h_tokens,
+      cacheWriteTokens,
+    ),
     actualServiceTier: readServiceTier(response?.service_tier),
   };
 }
@@ -303,17 +292,22 @@ export function trackUsageAsync(trackingData: UsageTracking): void {
     })
     .then(async (payload) => {
       try {
-        await sendToRevenium(payload, trackingData.enforcementScope);
+        return await sendToRevenium(payload, trackingData.enforcementScope);
       } finally {
         printUsageSummary(payload);
       }
     })
-    .catch((error) => {
-      logger.warn("Usage tracking failed", {
-        error: error instanceof Error ? error.message : String(error),
-      });
-      trackingData.onDeliveryFailure?.();
-    });
+    .then(
+      (delivery) => {
+        if (delivery === "key-unusable") trackingData.onDeliveryFailure?.();
+      },
+      (error) => {
+        logger.warn("Usage tracking failed", {
+          error: error instanceof Error ? error.message : String(error),
+        });
+        trackingData.onDeliveryFailure?.();
+      },
+    );
 }
 
 export function trackFailedCall({ startTime, error, ...call }: FailedCallTracking): void {
@@ -591,11 +585,7 @@ export class CompletionsInterface {
       trackUsageAsync({
         requestId: response.id || requestId,
         model: response.model,
-        promptTokens: response.usage?.prompt_tokens || 0,
-        completionTokens: response.usage?.completion_tokens || 0,
-        totalTokens: response.usage?.total_tokens || 0,
-        reasoningTokens: response.usage?.completion_tokens_details?.reasoning_tokens,
-        cachedTokens: response.usage?.prompt_tokens_details?.cached_tokens,
+        ...extractChatCompletionUsage(response.usage),
         duration,
         finishReason: response.choices[0]?.finish_reason || null,
         usageMetadata: metadata,
@@ -1306,6 +1296,7 @@ export class ResponsesInterface {
         response.status,
         response.incomplete_details?.reason,
         getLogger(),
+        response.output,
       ),
       usageMetadata: withResponseIdempotencyKey(
         responseId,
@@ -1401,6 +1392,7 @@ export class ResponsesInterface {
             finalResponse.status,
             finalResponse.incomplete_details?.reason,
             getLogger(),
+            finalResponse.output,
           )
         : "cancelled";
 

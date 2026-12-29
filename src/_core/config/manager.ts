@@ -1,6 +1,6 @@
 import { ReveniumConfig, Logger } from "../types/index.js";
 import { loadConfigFromEnv } from "./loader.js";
-import { validateConfig } from "./validator.js";
+import { validateConfig, withTrimmedApiKeys } from "./validator.js";
 
 export const defaultLogger: Logger = {
   debug: (message: string, ...args: unknown[]) => {
@@ -28,7 +28,7 @@ export function getConfig(): ReveniumConfig | null {
 
 export function setConfig(config: ReveniumConfig): void {
   validateConfig(config);
-  globalConfig = { ...config };
+  globalConfig = withTrimmedApiKeys(config);
   globalLogger.debug("Revenium configuration updated", {
     baseUrl: config.reveniumBaseUrl,
     hasApiKey: !!config.reveniumApiKey,

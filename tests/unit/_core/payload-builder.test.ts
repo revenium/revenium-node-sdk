@@ -19,8 +19,10 @@ import {
   type ImageOperationSubtype,
   type VideoOperationSubtype,
 } from "../../../src/_core/metering/operation-subtype";
+import { createMockFetch } from "../../helpers/fixtures";
 import { resetRegionCache } from "../../../src/_core/metadata/trace-fields";
 import { getErrorStatus } from "../../../src/_core/resilience/error-handler";
+import { defaultLogger, setLogger } from "../../../src/_core/config/manager";
 import {
   Credential,
   ReveniumPayload,
@@ -485,7 +487,11 @@ describe("multimodal operationSubtype", () => {
     expect(payload.characterCount).toBeUndefined();
   });
 
-  const buildTranscription = (response: unknown, request: Record<string, unknown> = {}) =>
+  const buildTranscription = (
+    response: unknown,
+    request: Record<string, unknown> = {},
+    usageMetadata?: UsageMetadata,
+  ) =>
     buildAudioPayload(
       "transcription",
       response,
@@ -495,6 +501,7 @@ describe("multimodal operationSubtype", () => {
       "OpenAI",
       "OPENAI",
       "revenium-openai-node",
+      usageMetadata,
     );
 
   it("bills a transcription by the seconds the provider reports in its usage object", () => {
@@ -543,6 +550,25 @@ describe("multimodal operationSubtype", () => {
     expect(payload.durationSeconds).toBeUndefined();
     expect(payload.attributes?.audio_token_count).toBe(19);
   });
+
+  it.each(["tts", "speech"] as const)(
+    "bills a token-metered transcription labeled %s by its audio input tokens, priced as a transcription",
+    (label) => {
+      const payload = buildTranscription(
+        {
+          text: "hello",
+          usage: { type: "tokens", input_tokens: 19, input_token_details: { audio_tokens: 19 } },
+        },
+        {},
+        { operationSubtype: label },
+      );
+
+      expect(payload.operationSubtype).toBe("transcription");
+      expect(payload.billingUnit).toBe("PER_TOKEN");
+      expect(payload.inputAudioTokenCount).toBe(19);
+      expect(payload.characterCount).toBeUndefined();
+    },
+  );
 
   it.each([
     ["without an input token breakdown", { type: "tokens", input_tokens: 19, output_tokens: 7 }],
@@ -631,6 +657,35 @@ describe("multimodal operationSubtype", () => {
     expect(payload.characterCount).toBe(21);
     expect(payload.durationSeconds).toBeUndefined();
   });
+
+  it.each([
+    ["tts", "realtime"],
+    ["tts", "synthesis"],
+    ["speech_synthesis", "realtime"],
+  ] as const)(
+    "bills a %s speech call labeled %s by the characters the caller sent, priced as tts",
+    (detected, label) => {
+      const payload = buildAudioPayload(
+        detected,
+        {},
+        { model: "gpt-4o-mini-tts", input: "twenty one characters", voice: "alloy" },
+        Date.now() - 1000,
+        1000,
+        "OpenAI",
+        "OPENAI",
+        "revenium-openai-node",
+        { operationSubtype: label },
+      );
+
+      expect(payload.operationSubtype).toBe("tts");
+      expect(payload.billingUnit).toBe("PER_CHARACTER");
+      expect(payload.characterCount).toBe(21);
+      expect(payload.attributes?.requested_character_count).toBe(21);
+      expect(payload.durationSeconds).toBeUndefined();
+      expect(payload.attributes).not.toHaveProperty("actual_duration_seconds");
+      expect(payload.isRealtime).toBe(label === "realtime");
+    },
+  );
 
   it("bills no seconds for a failed video and marks it as an error", () => {
     const payload = buildVideoPayload(
@@ -1055,6 +1110,136 @@ describe("audio fields at the top level", () => {
   });
 });
 
+describe("image fields at the top level", () => {
+  const buildOpenAiImage = (
+    subtype: ImageOperationSubtype,
+    request: Record<string, unknown>,
+    response: unknown = { data: [{ url: "https://example.com/1.png" }] },
+    extra?: Parameters<typeof buildImagePayload>[9],
+  ) =>
+    buildImagePayload(
+      subtype,
+      response,
+      { n: 1, model: "dall-e-3", ...request },
+      Date.now() - 1000,
+      1000,
+      "OpenAI",
+      "OPENAI",
+      "revenium-openai-node",
+      undefined,
+      extra,
+    );
+
+  it("reports a rewritten prompt and no source image for a generation", () => {
+    const payload = buildOpenAiImage(
+      "generation",
+      {},
+      { data: [{ url: "https://example.com/1.png", revised_prompt: "a red fox at dusk" }] },
+    );
+
+    expect(payload.revisedPromptProvided).toBe(true);
+    expect(payload.sourceImageProvided).toBe(false);
+    expect(payload.attributes?.revised_prompt_provided).toBe(true);
+  });
+
+  it("reports a source image for an edit and keeps the mask attribute", () => {
+    const payload = buildOpenAiImage("edit", { mask: "mask.png" });
+
+    expect(payload.sourceImageProvided).toBe(true);
+    expect(payload.attributes?.has_mask).toBe(true);
+    expect(payload).not.toHaveProperty("revisedPromptProvided");
+  });
+
+  it("reports a source image for an edit the provider refused", () => {
+    const payload = buildOpenAiImage("edit", {}, undefined, { failed: true });
+
+    expect(payload.sourceImageProvided).toBe(true);
+    expect(payload.actualImageCount).toBe(0);
+  });
+
+  it("reports no rewritten prompt for a generation that failed", () => {
+    const payload = buildOpenAiImage("generation", {}, undefined, { failed: true });
+
+    expect(payload.revisedPromptProvided).toBe(false);
+    expect(payload.attributes?.revised_prompt_provided).toBe(false);
+  });
+
+  it("reports no rewritten prompt when the provider sends a null revised prompt", () => {
+    const payload = buildOpenAiImage(
+      "generation",
+      {},
+      { data: [{ url: "https://example.com/1.png", revised_prompt: null }] },
+    );
+
+    expect(payload.revisedPromptProvided).toBe(false);
+    expect(payload.attributes?.revised_prompt_provided).toBe(false);
+  });
+
+  it.each(["variation", "upscale", "inpainting"] as const)(
+    "reports a source image for %s",
+    (subtype) => {
+      expect(buildOpenAiImage(subtype, {}).sourceImageProvided).toBe(true);
+    },
+  );
+
+  it("reports a source image when the caller declares a generation an edit", () => {
+    const payload = buildImage("generation", { operationSubtype: "edit" });
+
+    expect(payload.sourceImageProvided).toBe(true);
+  });
+
+  it("reports the delivery format the caller asked for and none when it asked for none", () => {
+    const withoutFormat = buildOpenAiImage("generation", {});
+
+    expect(buildOpenAiImage("generation", { response_format: "b64_json" }).format).toBe("b64_json");
+    expect(withoutFormat).not.toHaveProperty("format");
+    expect(withoutFormat.attributes?.response_format).toBe("url");
+  });
+
+  it("sends a 20-character format and leaves out a longer one or one that is not a string", () => {
+    const whole = "b".repeat(20);
+
+    expect(buildOpenAiImage("generation", { response_format: whole }).format).toBe(whole);
+    expect(buildOpenAiImage("generation", { response_format: "b".repeat(21) })).not.toHaveProperty(
+      "format",
+    );
+    expect(
+      buildOpenAiImage("generation", { response_format: { type: "b64_json" } }),
+    ).not.toHaveProperty("format");
+  });
+
+  it("sends a 100-character source transaction whole and leaves out a longer one", () => {
+    const whole = "s".repeat(100);
+
+    expect(buildImage("edit", { sourceTransactionId: whole }).sourceTransactionId).toBe(whole);
+    expect(buildImage("edit", { sourceTransactionId: "s".repeat(101) })).not.toHaveProperty(
+      "sourceTransactionId",
+    );
+  });
+
+  it("sends the source transaction on image and video records only", async () => {
+    const metadata: UsageMetadata = { sourceTransactionId: "src-1" };
+
+    expect(buildImage("edit", metadata).sourceTransactionId).toBe("src-1");
+    expect(buildVideo("extend", metadata).sourceTransactionId).toBe("src-1");
+    for (const record of [
+      await buildPayload(createParams({ usageMetadata: metadata })),
+      buildAudio("transcription", metadata),
+    ]) {
+      expect(record).not.toHaveProperty("sourceTransactionId");
+    }
+  });
+
+  it("sends a 255-character source transaction whole on the video record and leaves out a longer one", () => {
+    const whole = "s".repeat(255);
+
+    expect(buildVideo("upscale", { sourceTransactionId: whole }).sourceTransactionId).toBe(whole);
+    expect(buildVideo("upscale", { sourceTransactionId: "s".repeat(256) })).not.toHaveProperty(
+      "sourceTransactionId",
+    );
+  });
+});
+
 describe("credential alias as the subscriber credential name", () => {
   const ENV_ALIAS = "env-alias";
 
@@ -1318,5 +1503,117 @@ describe("getErrorStatus", () => {
     { label: "a non-object", error: "boom" },
   ])("returns nothing for $label", ({ error }) => {
     expect(getErrorStatus(error)).toBeUndefined();
+  });
+});
+
+describe("chat record region from the instance metadata service", () => {
+  const REGION_URL = "http://169.254.169.254/latest/meta-data/placement/region";
+  const TOKEN_URL = "http://169.254.169.254/latest/api/token";
+  const originalFetch = global.fetch;
+
+  afterEach(() => {
+    global.fetch = originalFetch;
+    setLogger(defaultLogger);
+    jest.useRealTimers();
+  });
+
+  it.each([
+    { reply: "a 404 page", status: 404, body: "<html><title>Error 404 (Not Found)</title></html>" },
+    { reply: "a 403 with a region-shaped body", status: 403, body: "Forbidden" },
+    { reply: "a 200 page", status: 200, body: "<html><body>Sign in</body></html>" },
+    { reply: "a 200 body of 64 characters", status: 200, body: "a".repeat(64) },
+  ])("sends no region when the service answers with $reply", async ({ status, body }) => {
+    global.fetch = createMockFetch().mockImplementation(async () => new Response(body, { status }));
+
+    expect((await buildPayload(createParams())).region).toBeUndefined();
+  });
+
+  it("sends the region the service answers without a token", async () => {
+    global.fetch = createMockFetch().mockImplementation(
+      async () => new Response("us-gov-west-1\n"),
+    );
+
+    expect((await buildPayload(createParams())).region).toBe("us-gov-west-1");
+  });
+
+  it("sends the region of a server that refuses requests without a token", async () => {
+    global.fetch = createMockFetch().mockImplementation(async (url, init) => {
+      const headers = new Headers(init?.headers);
+      if (url === TOKEN_URL && init?.method === "PUT") {
+        return headers.has("X-aws-ec2-metadata-token-ttl-seconds")
+          ? new Response("session-token")
+          : new Response("Bad Request", { status: 400 });
+      }
+      return url === REGION_URL && headers.get("X-aws-ec2-metadata-token") === "session-token"
+        ? new Response("eu-central-1")
+        : new Response("Unauthorized", { status: 401 });
+    });
+
+    expect((await buildPayload(createParams())).region).toBe("eu-central-1");
+  });
+
+  it("sends no region when the token request is refused", async () => {
+    global.fetch = createMockFetch().mockImplementation(
+      async (url) => new Response("Forbidden", { status: url === TOKEN_URL ? 403 : 401 }),
+    );
+
+    expect((await buildPayload(createParams())).region).toBeUndefined();
+  });
+
+  it.each([200, 404])(
+    "sends no region and releases a stalled body of a %i reply",
+    async (status) => {
+      let released = false;
+      global.fetch = createMockFetch().mockImplementation(async (_url, init) => {
+        const body = new ReadableStream({
+          start(stream) {
+            init?.signal?.addEventListener("abort", () => {
+              released = true;
+              stream.error(new Error("aborted"));
+            });
+          },
+        });
+        return new Response(body, { status });
+      });
+
+      expect((await buildPayload(createParams())).region).toBeUndefined();
+      expect(released).toBe(true);
+    },
+  );
+
+  it("sends no region and logs why when the lookup fails", async () => {
+    const debug = jest.fn();
+    setLogger({ ...defaultLogger, debug });
+    global.fetch = createMockFetch().mockRejectedValue(new Error("connect EHOSTUNREACH"));
+
+    expect((await buildPayload(createParams())).region).toBeUndefined();
+    expect(debug).toHaveBeenCalledWith("Region lookup from the instance metadata service failed", {
+      error: "connect EHOSTUNREACH",
+    });
+  });
+
+  it("finishes the record 1 second after the lookup starts when the token never arrives", async () => {
+    jest.useFakeTimers();
+    global.fetch = createMockFetch().mockImplementation(
+      (url, init) =>
+        new Promise<Response>((resolve, reject) => {
+          init?.signal?.addEventListener("abort", () => reject(new Error("aborted")));
+          if (url === REGION_URL) {
+            setTimeout(() => resolve(new Response("Unauthorized", { status: 401 })), 900);
+          }
+        }),
+    );
+    let payload: ReveniumPayload | undefined;
+    void buildPayload(createParams()).then((built) => {
+      payload = built;
+    });
+
+    await jest.advanceTimersByTimeAsync(999);
+    expect(payload).toBeUndefined();
+
+    await jest.advanceTimersByTimeAsync(1);
+    expect(payload).toBeDefined();
+    expect(payload?.region).toBeUndefined();
+    expect(global.fetch).toHaveBeenCalledWith(TOKEN_URL, expect.anything());
   });
 });

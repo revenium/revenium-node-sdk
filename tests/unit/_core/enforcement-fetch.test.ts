@@ -23,6 +23,14 @@ import {
   resetEnforcementCircuitBreakers,
 } from "../../../src/_core/resilience/circuit-breaker";
 import type { Logger, ReveniumConfig } from "../../../src/_core/types/index";
+import { resetMeteringWarnings } from "../../../src/_core/metering/metering-context";
+import {
+  captureFailure,
+  countWarnings,
+  keyWithInside,
+  leakedKeyParts,
+  ONE_NOT_RECORDED_WARNING,
+} from "../../helpers/fixtures";
 
 const TEAM_ID = "Ol3wbl";
 const rulesUrlOf = (teamId: string) =>
@@ -125,6 +133,36 @@ describe("enforcement rules fetch", () => {
     expect(message).toContain("provider calls pass through");
     expect(message).toContain("reveniumTeamId");
     expect(message).toContain(ENV_VARS.TEAM_ID);
+  });
+
+  it("asks for no rules, warns once and lets calls through when the key is malformed", async () => {
+    resetMeteringWarnings();
+    setConfig({ ...getConfig()!, reveniumApiKey: keyWithInside("\n") });
+
+    startEnforcementPolling();
+    const failure = await captureFailure(() => enforceCostControls({ model: "gpt-4" }));
+    await pollOnce();
+
+    expect(failure?.name).toBeUndefined();
+    expect(fetchMock.mock.calls.length).toBe(0);
+    expect(leakedKeyParts(warn.mock.calls)).toEqual([]);
+    expect(countWarnings(warn.mock.calls.map((call) => ["warn", ...call]))).toEqual(
+      ONE_NOT_RECORDED_WARNING,
+    );
+  });
+
+  it("asks for the rules under the trimmed key", async () => {
+    const workingKey = keyWithInside("");
+    setConfig({ ...getConfig()!, reveniumApiKey: `\u00a0${workingKey}\u00a0` });
+    fetchMock.mockResolvedValue(respondWith(204));
+
+    startEnforcementPolling();
+    await jest.advanceTimersByTimeAsync(0);
+
+    const sentTrimmed = fetchMock.mock.calls.map(
+      ([, init]) => init.headers["x-api-key"] === workingKey,
+    );
+    expect(sentTrimmed).toEqual([true]);
   });
 
   it("caches an empty rule set on 204 without warning", async () => {
@@ -388,6 +426,53 @@ describe("enforcement rules fetch", () => {
     expect(getEnforcementCircuitBreaker(configuredScopeKey()).getStats().failureCount).toBe(1);
   });
 
+  it.each([null, {}, { rules: "nope" }, "string"])(
+    "keeps the held cost controls when a 200 reply holds no list of rules: %j",
+    async (body) => {
+      fetchMock.mockResolvedValueOnce(respondWith(200, { rules: [buildRule(1)] }));
+      startEnforcementPolling();
+      await jest.advanceTimersByTimeAsync(0);
+
+      fetchMock.mockResolvedValue(respondWith(200, body));
+      await pollOnce();
+
+      expect(getRules(configuredScopeKey())).toHaveLength(1);
+      expect(() => enforcePreCallRules({})).toThrow(CostLimitExceeded);
+      expect(warn).toHaveBeenCalledWith(
+        expect.stringContaining("remain in use until they are 300 s old"),
+        { error: "Enforcement rules response holds no list of rules" },
+      );
+      expect(getEnforcementCircuitBreaker(configuredScopeKey()).getStats().failureCount).toBe(1);
+    },
+  );
+
+  it("lets calls through when the first reply holds no list of rules", async () => {
+    fetchMock.mockResolvedValue(respondWith(200, {}));
+
+    startEnforcementPolling();
+    const initialRules = waitForInitialRules();
+    await jest.advanceTimersByTimeAsync(0);
+
+    await expect(initialRules).resolves.toBeUndefined();
+    expect(() => enforcePreCallRules({})).not.toThrow();
+    expect(warn).toHaveBeenCalledWith(
+      expect.stringContaining("provider calls pass through"),
+      expect.anything(),
+    );
+  });
+
+  it("clears the held cost controls when a 200 reply holds an empty list", async () => {
+    fetchMock.mockResolvedValueOnce(respondWith(200, { rules: [buildRule(1)] }));
+    startEnforcementPolling();
+    await jest.advanceTimersByTimeAsync(0);
+
+    fetchMock.mockResolvedValue(respondWith(200, { rules: [] }));
+    await pollOnce();
+
+    expect(getRules(configuredScopeKey())).toHaveLength(0);
+    expect(warn).not.toHaveBeenCalled();
+  });
+
   describe("rows a cost control carries that this SDK cannot evaluate", () => {
     async function serveRuleWithFilters(
       filters: unknown,
@@ -465,6 +550,85 @@ describe("enforcement rules fetch", () => {
 
       expect(fetchMock).toHaveBeenCalledTimes(2);
       expect(warn).toHaveBeenCalledTimes(1);
+    });
+  });
+
+  function unreadableWarnings(): any[][] {
+    return warn.mock.calls.filter(([message]) => String(message).includes("cannot read it"));
+  }
+
+  describe("a cost control this SDK cannot read", () => {
+    async function serveRules(rules: unknown[]): Promise<void> {
+      fetchMock.mockResolvedValue(respondWith(200, { rules }));
+      startEnforcementPolling();
+      await jest.advanceTimersByTimeAsync(0);
+    }
+
+    it.each([
+      [
+        "warns once with its id and still enforces the readable cost controls",
+        { periodType: "HOURLY" },
+      ],
+      ["warns once for an unknown action", { action: "PAUSE" }],
+    ])("%s", async (_case, unreadable) => {
+      await serveRules([{ ...buildRule(21), ...unreadable }, buildRule(1)]);
+      await pollOnce();
+      await pollOnce();
+
+      expect(fetchMock).toHaveBeenCalledTimes(3);
+      expect(unreadableWarnings()).toHaveLength(1);
+      expect(unreadableWarnings()[0][1]).toEqual({
+        ruleId: 21,
+        name: "rule-21",
+        action: "BLOCK",
+        periodType: "DAILY",
+        ...unreadable,
+      });
+      expect(getRules(configuredScopeKey()).map((rule) => rule.ruleId)).toEqual([1]);
+      expect(() => enforcePreCallRules({})).toThrow(CostLimitExceeded);
+    });
+
+    it("names a cost control whose id it cannot read", async () => {
+      await serveRules([
+        { ...buildRule(1), ruleId: null, name: "no-id" },
+        { ...buildRule(1), ruleId: "mN3xpQz", name: "hashed-id" },
+      ]);
+
+      expect(unreadableWarnings().map(([, context]) => context)).toEqual([
+        { ruleId: undefined, name: "no-id", action: "BLOCK", periodType: "DAILY" },
+        { ruleId: "mN3xpQz", name: "hashed-id", action: "BLOCK", periodType: "DAILY" },
+      ]);
+    });
+
+    it("warns again when the cost control becomes readable and then unreadable", async () => {
+      const unreadable = { ...buildRule(21), periodType: "HOURLY" };
+      await serveRules([unreadable]);
+
+      fetchMock.mockResolvedValue(respondWith(200, { rules: [buildRule(21)] }));
+      await pollOnce();
+      fetchMock.mockResolvedValue(respondWith(200, { rules: [unreadable] }));
+      await pollOnce();
+
+      expect(unreadableWarnings()).toHaveLength(2);
+    });
+
+    it("warns again when the cost control returns after a reply with none configured", async () => {
+      const unreadable = { ...buildRule(21), periodType: "HOURLY" };
+      await serveRules([unreadable]);
+
+      fetchMock.mockResolvedValue(respondWith(204));
+      await pollOnce();
+      fetchMock.mockResolvedValue(respondWith(200, { rules: [unreadable] }));
+      await pollOnce();
+
+      expect(unreadableWarnings()).toHaveLength(2);
+    });
+
+    it("warns once for several items it cannot name", async () => {
+      await serveRules([null, "bad", buildRule(1)]);
+
+      expect(unreadableWarnings()).toHaveLength(1);
+      expect(getRules(configuredScopeKey())).toHaveLength(1);
     });
   });
 
@@ -686,6 +850,29 @@ describe("enforcement rules fetch", () => {
       expect(rulesRequestsFor(orgB)).toHaveLength(3);
       expect(warnedRuleIds.sort()).toEqual([15, 15, 16, 17]);
     });
+
+    it("warns each organization once about a cost control it cannot read across three polls", async () => {
+      const unreadableRule = (ruleId: number, organization: string) => ({
+        ...buildRule(ruleId),
+        name: `${organization}-${ruleId}`,
+        periodType: "HOURLY",
+      });
+      serveRulesByKey({
+        [orgA.reveniumApiKey]: { rules: [unreadableRule(21, "A"), unreadableRule(22, "A")] },
+        [orgB.reveniumApiKey]: { rules: [unreadableRule(21, "B"), unreadableRule(23, "B")] },
+      });
+
+      await configureBoth();
+      await pollOnce();
+      await pollOnce();
+
+      const warnedNames = warn.mock.calls
+        .filter(([message]) => String(message).includes("cannot read it"))
+        .map(([, context]) => context.name);
+      expect(rulesRequestsFor(orgA)).toHaveLength(3);
+      expect(rulesRequestsFor(orgB)).toHaveLength(3);
+      expect(warnedNames.sort()).toEqual(["A-21", "A-22", "B-21", "B-23"]);
+    });
   });
 
   it("keeps 5xx failures on the breaker when a 4xx follows", async () => {
@@ -749,6 +936,12 @@ describe("enforcement rules fetch", () => {
       await jest.advanceTimersByTimeAsync(0);
 
       expect(() => enforcePreCallRules(scope)).not.toThrow();
+    });
+
+    it("a refresh whose reply holds no list of rules keeps the block", async () => {
+      await blockThenRefresh({});
+
+      expect(() => enforcePreCallRules(scope)).toThrow("Daily cap reached");
     });
 
     it("keeps the block while another rule with the same name is still breached", async () => {

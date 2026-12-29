@@ -29,6 +29,8 @@ const MAX_ERROR_REASON_LENGTH = 255;
 const BACKEND_SQUAD_COLUMN_MAX_LENGTH = 256;
 const BACKEND_AGENT_VERSION_COLUMN_MAX_LENGTH = 64;
 const BACKEND_CREDENTIAL_NAME_COLUMN_MAX_LENGTH = 255;
+const BACKEND_IMAGE_SOURCE_TRANSACTION_ID_COLUMN_MAX_LENGTH = 100;
+const BACKEND_VIDEO_SOURCE_TRANSACTION_ID_COLUMN_MAX_LENGTH = 255;
 
 const ERROR_CODE_RULE: MetadataFieldRule = {
   accepts: isHttpStatusCode,
@@ -99,6 +101,23 @@ const SERVICE_TIER_FIELD_MAP: MetadataFieldConfig[] = [
     transform: (value) => acceptOrDrop("actualServiceTier", SERVICE_TIER_RULE, value),
   },
 ];
+
+function sourceLineageFieldMap(maxLength: number): MetadataFieldConfig[] {
+  const rule = boundedStringRule(maxLength);
+  return [
+    {
+      source: "sourceTransactionId",
+      transform: (value) => acceptOrDrop("sourceTransactionId", rule, value),
+    },
+  ];
+}
+
+const IMAGE_LINEAGE_FIELD_MAP = sourceLineageFieldMap(
+  BACKEND_IMAGE_SOURCE_TRANSACTION_ID_COLUMN_MAX_LENGTH,
+);
+const VIDEO_LINEAGE_FIELD_MAP = sourceLineageFieldMap(
+  BACKEND_VIDEO_SOURCE_TRANSACTION_ID_COLUMN_MAX_LENGTH,
+);
 
 const MULTI_AGENT_FIELD_MAP: MetadataFieldConfig[] = [
   {
@@ -435,6 +454,14 @@ export function resolveCallOutcomeFields(usageMetadata?: UsageMetadata): Record<
 
 export function resolveServiceTierFields(usageMetadata?: UsageMetadata): Record<string, unknown> {
   return usageMetadata ? resolveMappedFields(SERVICE_TIER_FIELD_MAP, usageMetadata) : {};
+}
+
+export function resolveImageLineageFields(usageMetadata?: UsageMetadata): Record<string, unknown> {
+  return usageMetadata ? resolveMappedFields(IMAGE_LINEAGE_FIELD_MAP, usageMetadata) : {};
+}
+
+export function resolveVideoLineageFields(usageMetadata?: UsageMetadata): Record<string, unknown> {
+  return usageMetadata ? resolveMappedFields(VIDEO_LINEAGE_FIELD_MAP, usageMetadata) : {};
 }
 
 function withConfiguredAgentVersion(usageMetadata?: UsageMetadata | null): UsageMetadata {

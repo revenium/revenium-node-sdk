@@ -32,6 +32,8 @@ const SUPPORTED_ENDPOINTS = [
   "/v1/embeddings",
 ];
 
+const SERVED_DEPLOYMENT_HEADER = "x-litellm-model-name";
+
 let litellmConfig: LiteLLMConfig | null = null;
 let isPatched = false;
 let originalFetch: typeof globalThis.fetch | null = null;
@@ -106,7 +108,8 @@ async function handleNonStreamingResponse(
   const logger = getLogger();
   try {
     const responseData = (await response.json()) as LiteLLMChatCompletionResponse;
-    const usage = extractUsageFromResponse(responseData, model);
+    const servedDeployment = response.headers.get(SERVED_DEPLOYMENT_HEADER) ?? undefined;
+    const usage = extractUsageFromResponse(responseData, model, servedDeployment);
     const requestBody = extractRequestBody(requestContext.body);
 
     trackUsageAsync({
@@ -155,6 +158,7 @@ async function handleStreamingResponse(
       duration,
       responseFormat,
       requestBody,
+      response.headers.get(SERVED_DEPLOYMENT_HEADER) ?? undefined,
     );
     await streamParser.parseStream(response.body);
   } catch (error) {

@@ -234,6 +234,15 @@ describe("ReveniumFal.queue metering", () => {
     expect(body.subscriber).toEqual(expect.objectContaining({ id: "sub-b" }));
   });
 
+  it("a queued video job carries the source transaction it was submitted with", async () => {
+    await submitAndCollect(createClient(), { sourceTransactionId: "vid-src-1" });
+    await waitForRecords(meteringTransport, 1);
+
+    const [record] = meteringCalls(meteringTransport);
+    expect(record[0]).toContain("/ai/video");
+    expect(recordBody(record).sourceTransactionId).toBe("vid-src-1");
+  });
+
   it("a result collected by another process is metered with the collection metadata", async () => {
     await createClient().queue.submit(ENDPOINT, { input: JOB_INPUT });
 

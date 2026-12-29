@@ -3,7 +3,9 @@ import { getLogger } from "../_core/config/manager.js";
 import { sendToRevenium } from "../_core/metering/api-client.js";
 import {
   buildMetadataFields,
+  resolveImageLineageFields,
   resolvePromptContextFields,
+  resolveVideoLineageFields,
 } from "../_core/metadata/metadata-builder.js";
 import {
   getEnvironment,
@@ -18,13 +20,13 @@ import {
 import {
   IMAGE_OPERATION_SUBTYPES,
   VIDEO_OPERATION_SUBTYPES,
-  resolveAudioBillingUnit,
+  resolveAudioBilling,
   resolveAudioOperationSubtype,
   resolveOperationSubtype,
   toMeteringBillingUnit,
   type AudioOperationSubtype,
 } from "../_core/metering/operation-subtype.js";
-import { buildAudioFields } from "../_core/metering/payload-builder.js";
+import { buildAudioFields, buildImageFields } from "../_core/metering/payload-builder.js";
 import { printUsageSummary } from "../_core/prompt/summary-printer.js";
 import type { ReveniumPayload } from "../_core/types/index.js";
 import {
@@ -76,6 +78,7 @@ const METERED_INPUT_KEYS = [
   "sample_rate",
   ...DURATION_KEYS,
 ] as const;
+const SOURCE_IMAGE_PRESENCE_ONLY_KEYS = ["image_url", "image_urls", "mask_url"] as const;
 
 export type FalResultCall = Omit<FalTrackingData, "operationType" | "duration" | "result"> & {
   result: unknown;
@@ -94,10 +97,25 @@ export function buildFalEnforcementScope(
   return buildEnforcementCriteria(metadata, extractModelName(endpointId, input), PROVIDER);
 }
 
+function isSuppliedSourceImage(value: unknown): boolean {
+  if (Array.isArray(value)) return value.some(isSuppliedSourceImage);
+  if (typeof value === "string") return value.trim() !== "";
+  return value !== undefined && value !== null;
+}
+
+function suppliedSourceImageKeys(input: Record<string, unknown>) {
+  return SOURCE_IMAGE_PRESENCE_ONLY_KEYS.filter((key) => isSuppliedSourceImage(input[key]));
+}
+
+function carriesSourceImage(input: Record<string, unknown> = {}): boolean {
+  return suppliedSourceImageKeys(input).length > 0;
+}
+
 export function retainMeteredInput(input: Record<string, unknown> = {}): Record<string, unknown> {
-  return Object.fromEntries(
-    METERED_INPUT_KEYS.filter((key) => input[key] !== undefined).map((key) => [key, input[key]]),
-  );
+  return Object.fromEntries([
+    ...METERED_INPUT_KEYS.filter((key) => input[key] !== undefined).map((key) => [key, input[key]]),
+    ...suppliedSourceImageKeys(input).map((key) => [key, true]),
+  ]);
 }
 
 function buildCommonFields(
@@ -165,6 +183,7 @@ function buildImageTrackingPayload(data: FalTrackingData): ReveniumPayload {
   const requestedCount = (data.input?.num_images as number) ?? 1;
   const imageSize = data.input?.image_size;
   const resolution = resolveImageResolution(images[0], imageSize);
+  const subtype = subtypeFor(data, IMAGE_OPERATION_SUBTYPES, detectImageSubtype(data.endpointId));
 
   const attributes: Record<string, unknown> = {
     billing_unit: "per_image",
@@ -177,11 +196,7 @@ function buildImageTrackingPayload(data: FalTrackingData): ReveniumPayload {
   if (result?.has_nsfw_concepts) attributes.has_nsfw_concepts = result.has_nsfw_concepts;
 
   return {
-    ...buildCommonFields(
-      data,
-      data.usageMetadata,
-      subtypeFor(data, IMAGE_OPERATION_SUBTYPES, detectImageSubtype(data.endpointId)),
-    ),
+    ...buildCommonFields(data, data.usageMetadata, subtype),
     ...buildFalPromptFields(data, readCapturableImageLinks(result)),
     inputTokenCount: null,
     outputTokenCount: null,
@@ -189,6 +204,8 @@ function buildImageTrackingPayload(data: FalTrackingData): ReveniumPayload {
     requestedImageCount: requestedCount,
     actualImageCount: images.length,
     resolution,
+    ...buildImageFields(subtype, { requestCarriesSourceImage: carriesSourceImage(data.input) }),
+    ...resolveImageLineageFields(data.usageMetadata),
     attributes,
   };
 }
@@ -223,6 +240,7 @@ function buildVideoTrackingPayload(data: FalTrackingData): ReveniumPayload {
     videoJobId: data.requestId || undefined,
     asyncOperation: data.queued,
     resolution,
+    ...resolveVideoLineageFields(data.usageMetadata),
     attributes,
   };
 }
@@ -246,9 +264,9 @@ const MEASURED_DURATION_SUBTYPES: readonly AudioOperationSubtype[] = [
 function resolveAudioDurationSeconds(
   data: FalTrackingData,
   result: FalAudioResult,
-  subtype: AudioOperationSubtype,
+  subtypes: readonly AudioOperationSubtype[],
 ): number | undefined {
-  if (MEASURED_DURATION_SUBTYPES.includes(subtype)) {
+  if (subtypes.some((subtype) => MEASURED_DURATION_SUBTYPES.includes(subtype))) {
     return resolveTranscriptDurationSeconds(result);
   }
   return readStatedDurationSeconds(result) ?? readStatedDurationSeconds(data.input);
@@ -256,9 +274,10 @@ function resolveAudioDurationSeconds(
 
 function buildAudioTrackingPayload(data: FalTrackingData): ReveniumPayload {
   const result = data.result as FalAudioResult;
+  const performedSubtype = classifyAudioSubtype(data.endpointId);
   const subtype = resolveAudioOperationSubtype(
     data.usageMetadata?.operationSubtype,
-    classifyAudioSubtype(data.endpointId),
+    performedSubtype,
   );
 
   const attributes: Record<string, unknown> = {};
@@ -266,8 +285,14 @@ function buildAudioTrackingPayload(data: FalTrackingData): ReveniumPayload {
   let characterCount: number | undefined;
 
   const inputCharacterCount = readInputText(data.input)?.length ?? 0;
-  const audioDurationSeconds = resolveAudioDurationSeconds(data, result, subtype);
-  const billingUnit = resolveAudioBillingUnit(subtype, inputCharacterCount, audioDurationSeconds);
+  const audioDurationSeconds = resolveAudioDurationSeconds(data, result, [
+    subtype,
+    performedSubtype,
+  ]);
+  const { unit: billingUnit, pricedSubtype } = resolveAudioBilling(subtype, performedSubtype, {
+    characterCount: inputCharacterCount,
+    durationSeconds: audioDurationSeconds,
+  });
 
   if (billingUnit === "per_character") {
     characterCount = inputCharacterCount;
@@ -278,7 +303,7 @@ function buildAudioTrackingPayload(data: FalTrackingData): ReveniumPayload {
   }
 
   return {
-    ...buildCommonFields(data, data.usageMetadata, subtype),
+    ...buildCommonFields(data, data.usageMetadata, pricedSubtype),
     ...buildFalPromptFields(data, readCapturableAudioLink(result)),
     inputTokenCount: null,
     outputTokenCount: null,
@@ -332,7 +357,7 @@ export async function sendFalMetrics(data: FalTrackingData): Promise<boolean> {
   let success = true;
 
   try {
-    await sendToRevenium(payload, data.enforcementScope);
+    success = (await sendToRevenium(payload, data.enforcementScope)) !== "key-unusable";
   } catch (error) {
     success = false;
     logger.warn("Fal tracking failed", {

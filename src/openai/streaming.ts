@@ -13,6 +13,7 @@ import { streamEndReason } from "../_core/streaming/provider-stream.js";
 import { withProviderError } from "../_core/metadata/metadata-builder.js";
 import { readServiceTier } from "../_core/metering/provider-call-fields.js";
 import type { OpenAIRequestFields } from "./middleware.js";
+import { extractChatCompletionUsage } from "./chat-usage.js";
 
 export type TrackUsageFn = (data: any) => void;
 
@@ -37,7 +38,7 @@ export class StreamingWrapper implements AsyncIterable<OpenAI.ChatCompletionChun
   private startTime: number;
   private firstTokenTime?: number;
   private requestId: string;
-  private usage: any = {};
+  private usage?: OpenAI.CompletionUsage;
   private messages: any[];
   private accumulatedContent: string = "";
   private finishReason: string | null = null;
@@ -95,11 +96,7 @@ export class StreamingWrapper implements AsyncIterable<OpenAI.ChatCompletionChun
     return {
       requestId: this.requestId,
       model: this.responseModel || this.model,
-      promptTokens: this.usage.prompt_tokens || 0,
-      completionTokens: this.usage.completion_tokens || 0,
-      totalTokens: this.usage.total_tokens || 0,
-      reasoningTokens: this.usage.completion_tokens_details?.reasoning_tokens,
-      cachedTokens: this.usage.prompt_tokens_details?.cached_tokens,
+      ...extractChatCompletionUsage(this.usage),
       duration: Date.now() - this.startTime,
       finishReason,
       usageMetadata: withProviderError(this.metadata, error, OpenAI.APIUserAbortError),

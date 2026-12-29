@@ -2,6 +2,7 @@ import { randomUUID } from "crypto";
 import { stripReveniumServicePrefix } from "../base-url.js";
 import { layerOnEnvironment } from "../config/client-config.js";
 import { getConfig, getLogger } from "../config/manager.js";
+import { requireSendableApiKey } from "../config/validator.js";
 import {
   API_ENDPOINTS,
   DEFAULT_CONFIG,
@@ -25,6 +26,7 @@ import type {
   JobOutcomeAmendment,
   JobOutcomeRevisionEntry,
   JobOutcomeMetric,
+  JobOutcomeTimelineEntry,
   JobResource,
   JobsRequestOptions,
   JobTypeEconomics,
@@ -36,6 +38,7 @@ import type {
   ConversionFunnelResource,
   ListJobsParams,
   ListJobOutcomeMetricsParams,
+  JobTransactionsParams,
   ConversionFunnelParams,
   PageInfo,
   PagedResponse,
@@ -51,10 +54,11 @@ interface JobRequestOptions {
 const WRITE_KEY_HINT = `set ${ENV_VARS.WRITE_API_KEY} to a write key (rev_sk_) or provide reveniumWriteApiKey in config`;
 
 function resolveJobApiKey(settings: Partial<ReveniumConfig>, apiKey?: string): string {
-  const resolvedApiKey = apiKey ?? settings.reveniumWriteApiKey ?? settings.reveniumApiKey;
-  if (!resolvedApiKey) {
+  const configuredApiKey = apiKey ?? settings.reveniumWriteApiKey ?? settings.reveniumApiKey;
+  if (!configuredApiKey) {
     throw new ConfigurationError(`No Revenium API key for the Jobs API: ${WRITE_KEY_HINT}`);
   }
+  const resolvedApiKey = requireSendableApiKey(configuredApiKey);
   if (resolvedApiKey.startsWith(METERING_API_KEY_PREFIX)) {
     throw new ConfigurationError(
       `The Jobs API refuses metering keys (${METERING_API_KEY_PREFIX}): ${WRITE_KEY_HINT}`,
@@ -209,14 +213,18 @@ export async function getJobROI(jobId: string, teamId?: string): Promise<JobROIR
 export async function getJobTransactions(
   jobId: string,
   teamId?: string,
+  params: JobTransactionsParams = {},
 ): Promise<JobTimelineResource> {
-  const { url, headers } = buildJobRequest(`/${encodeURIComponent(jobId)}/transactions`, teamId);
+  const { url, headers } = buildJobRequest(`/${encodeURIComponent(jobId)}/transactions`, teamId, {
+    query: { ...params },
+  });
 
   const response = await fetch(url, { method: "GET", headers });
-  return handleResponse<JobTimelineResource>(
+  const raw = await handleResponse<JobTimelineResponse>(
     response,
     `Failed to get job transactions for ${jobId}`,
   );
+  return normalizeJobTimeline(raw);
 }
 
 export async function getConversionFunnel(
@@ -342,6 +350,23 @@ export async function listJobOutcomeMetrics(
   );
 }
 
+export async function getJobOutcomeTimeline(
+  jobId: string,
+  options: JobsRequestOptions = {},
+): Promise<JobOutcomeTimelineEntry[]> {
+  return callJobs(
+    {
+      method: "GET",
+      path: `/${encodeURIComponent(jobId)}/outcome/timeline`,
+      errorContext: `Failed to get outcome timeline for ${jobId}`,
+      scope: "read or write",
+      context: { jobId },
+      options,
+    },
+    readJson<JobOutcomeTimelineEntry[]>,
+  );
+}
+
 export async function appendJobOutcomeMetrics(
   jobId: string,
   metrics: OutcomeMetricEntry[],
@@ -460,6 +485,13 @@ interface SpringPageResponse {
   _embedded?: Record<string, unknown[]>;
   content?: unknown[];
   page?: PageInfo;
+}
+
+type JobTimelineResponse = Omit<JobTimelineResource, "hasMore" | "cursor"> &
+  Partial<Pick<JobTimelineResource, "hasMore" | "cursor">>;
+
+function normalizeJobTimeline(raw: JobTimelineResponse): JobTimelineResource {
+  return { ...raw, hasMore: raw.hasMore ?? false, cursor: raw.cursor ?? null };
 }
 
 function normalizePagedResponse<T>(raw: SpringPageResponse): PagedResponse<T> {

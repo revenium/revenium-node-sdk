@@ -258,12 +258,24 @@ function patchCloudClientPrototypes(
   patchBatchResults(messagesPrototype, betaMessagesPrototype);
 }
 
+const BUNDLER_REQUIRE_ERROR_PREFIX = "Dynamic require of ";
+
+function requireCloudModule(packageName: string): any {
+  if (typeof require !== "function") return undefined;
+  try {
+    return require(packageName);
+  } catch (error) {
+    if (getErrorMessage(error).startsWith(BUNDLER_REQUIRE_ERROR_PREFIX)) return undefined;
+    throw error;
+  }
+}
+
 async function patchCloudClient(probe: CloudClientProbe): Promise<void> {
   const { packageName } = probe;
 
   try {
     const cloudModule =
-      typeof require === "function" ? require(packageName) : await import(packageName);
+      requireCloudModule(packageName) ?? (await import(/* webpackIgnore: true */ packageName));
     if (!patchingContext.isPatched) return;
 
     patchCloudClientPrototypes(cloudModule, probe);

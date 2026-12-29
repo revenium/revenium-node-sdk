@@ -1,5 +1,5 @@
 import * as packageRoot from "../../../src";
-import { getConfig, resetConfig, setConfig } from "../../../src/_core/config/manager";
+import { getConfig, resetConfig, setConfig, setLogger } from "../../../src/_core/config/manager";
 import { CIRCUIT_BREAKER_CONFIG, DEFAULT_CONFIG, ENV_VARS } from "../../../src/_core/constants";
 import { getEnforcementCoverage } from "../../../src/_core/enforcement/coverage";
 import { ruleScopeOf } from "../../../src/_core/enforcement/engine";
@@ -9,7 +9,17 @@ import {
   resetEnforcementCircuitBreakers,
 } from "../../../src/_core/resilience/circuit-breaker";
 import { ConfigurationError, ReveniumApiError } from "../../../src/_core/resilience/error-handler";
-import { createHungFetch, createMockFetch, createReveniumConfig } from "../../helpers/fixtures";
+import type { CoveragePeriodEndAction, CoverageStackRow, CoverageStackSection } from "../../../src";
+import {
+  captureFailure,
+  createHeaderCheckingFetch,
+  createHungFetch,
+  createMockFetch,
+  createRecordingLogger,
+  createReveniumConfig,
+  keyWithInside,
+  leakedKeyParts,
+} from "../../helpers/fixtures";
 
 const TEAM_ID = "Ol3wbl";
 const API_KEY = "hak_test";
@@ -32,6 +42,47 @@ const COVERAGE_BODY = {
 };
 
 const FORBIDDEN_BODY = { status: 403, error: "Forbidden" };
+
+type IsPlainString<T> =
+  (<V>() => V extends T ? 1 : 2) extends <V>() => V extends string ? 1 : 2 ? true : false;
+
+const STACK_SECTIONS = {
+  BLOCKING_NOW: true,
+  ENFORCED_UNDER_LIMIT: true,
+  WARN_ONLY: true,
+  SHADOW: true,
+  ALERTS: true,
+  SWITCHED_OFF: true,
+} satisfies Record<CoverageStackSection, true>;
+
+const PERIOD_END_ACTIONS = {
+  RESTORE_LIMIT: true,
+  RETURN_TO_SHARED_LIMIT: true,
+} satisfies Record<CoveragePeriodEndAction, true>;
+
+const SHADOW_ROW: CoverageStackRow = {
+  ruleId: "mN3xpQz",
+  kind: "CAP",
+  name: "Ops monthly cap",
+  section: "SHADOW",
+  status: "WOULD_BLOCK",
+  locked: false,
+  whyApplies: { reason: "IN_DEPARTMENT", departmentId: 173, departmentName: "Ops" },
+  enforcedBy: "SDK",
+  measures: "PER_DEPARTMENT",
+  metricType: "TOTAL_COST",
+  limit: 500,
+  warnLimit: 400,
+  periodType: "MONTHLY",
+  windowStart: "2026-12-01T00:00:00Z",
+  windowEnd: "2026-12-31T23:59:59.999999999Z",
+  action: "BLOCK",
+  denyMessage: null,
+  hardLimitUntil: "2027-01-01T00:00:00Z",
+  hardLimitAfter: 250,
+  periodEndAction: "RESTORE_LIMIT",
+  periodEndsAt: "2027-01-01T00:00:00Z",
+};
 
 describe("getEnforcementCoverage", () => {
   let fetchMock: jest.Mock;
@@ -69,6 +120,44 @@ describe("getEnforcementCoverage", () => {
       }),
     );
     expect(coverage).toEqual(COVERAGE_BODY);
+  });
+
+  it("returns a Shadow stack row with its period-end fields unchanged", async () => {
+    respondWith({ jsonBody: { ...COVERAGE_BODY, stack: [SHADOW_ROW] } });
+
+    const coverage = await getEnforcementCoverage({ subscriber: "alice@example.com" });
+
+    expect(coverage.stack[0]).toEqual(SHADOW_ROW);
+  });
+
+  it("returns every current section and period-end action and still accepts values added later", async () => {
+    const currentRows = Object.keys(STACK_SECTIONS).flatMap((section) =>
+      Object.keys(PERIOD_END_ACTIONS).map((periodEndAction) => ({
+        ...SHADOW_ROW,
+        section,
+        periodEndAction,
+      })),
+    );
+    const laterRow: CoverageStackRow = {
+      ...SHADOW_ROW,
+      section: "SECTION_ADDED_LATER",
+      periodEndAction: "ACTION_ADDED_LATER",
+    };
+    const stack: CoverageStackRow[] = [...currentRows, laterRow];
+    respondWith({ jsonBody: { ...COVERAGE_BODY, stack } });
+
+    const coverage = await getEnforcementCoverage({ subscriber: "alice@example.com" });
+
+    expect(coverage.stack).toEqual(stack);
+  });
+
+  it("keeps the known sections and period-end actions distinct from a plain string so editors still suggest them", () => {
+    const sectionIsPlainString: IsPlainString<CoverageStackRow["section"]> = false;
+    const periodEndActionIsPlainString: IsPlainString<
+      Exclude<CoverageStackRow["periodEndAction"], null | undefined>
+    > = false;
+
+    expect([sectionIsPlainString, periodEndActionIsPlainString]).toEqual([false, false]);
   });
 
   it("sends the API key passed in options instead of the configured one", async () => {
@@ -216,5 +305,27 @@ describe("getEnforcementCoverage", () => {
     await expect(rejection).rejects.toBeInstanceOf(ConfigurationError);
     await expect(rejection).rejects.toThrow("initializeConfig()");
     expect(fetchMock).not.toHaveBeenCalled();
+  });
+});
+
+describe("getEnforcementCoverage with a malformed key", () => {
+  afterEach(() => {
+    resetConfig();
+  });
+
+  it("refuses a malformed options.apiKey and returns no part of it", async () => {
+    const { logger, entries } = createRecordingLogger();
+    setConfig(createReveniumConfig({ reveniumTeamId: TEAM_ID }));
+    setLogger(logger);
+    const fetchMock = createHeaderCheckingFetch();
+    global.fetch = fetchMock;
+
+    const error = await captureFailure(() =>
+      getEnforcementCoverage({ subscriber: "alice@example.com" }, { apiKey: keyWithInside("\n") }),
+    );
+
+    expect(error?.name).toBe("ConfigurationError");
+    expect(leakedKeyParts(error, entries)).toEqual([]);
+    expect(fetchMock.mock.calls.length).toBe(0);
   });
 });

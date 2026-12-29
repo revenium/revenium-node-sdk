@@ -3,6 +3,7 @@ import { ToolEventPayload } from "../types/tool-metering.js";
 import { getLogger } from "../config/manager.js";
 import { resolveConfig } from "../config/call-config.js";
 import { loadConfigFromEnv } from "../config/loader.js";
+import { sendableApiKeyOrWarn } from "../metering/metering-context.js";
 import { buildReveniumUrl } from "../metering/url-builder.js";
 import {
   DEFAULT_REVENIUM_BASE_URL,
@@ -26,6 +27,9 @@ export async function sendToolEvent(payload: ToolEventPayload): Promise<void> {
     return;
   }
 
+  const apiKey = sendableApiKeyOrWarn(config.reveniumApiKey);
+  if (apiKey === null) return;
+
   const url = buildReveniumUrl(
     config.reveniumBaseUrl || DEFAULT_REVENIUM_BASE_URL,
     API_ENDPOINTS.TOOL_EVENTS,
@@ -37,7 +41,7 @@ export async function sendToolEvent(payload: ToolEventPayload): Promise<void> {
   const headers: Record<string, string> = {
     "Content-Type": "application/json",
     Accept: "application/json",
-    "x-api-key": config.reveniumApiKey,
+    "x-api-key": apiKey,
     "Idempotency-Key": resolvedIdempotencyKey,
   };
   const serializedBody = JSON.stringify(body);
@@ -70,6 +74,10 @@ export async function sendToolEvent(payload: ToolEventPayload): Promise<void> {
     await executeWithMeteringCircuitBreaker((isProbe) =>
       withRetry(postOnce, isProbe ? 0 : DEFAULT_CONFIG.MAX_RETRIES),
     );
+    logger.debug("Tool event sent successfully", {
+      transactionId: payload.transactionId,
+      toolId: payload.toolId,
+    });
   } catch (error) {
     if (shouldBufferError(error)) {
       getMeteringBuffer().push({ url, headers, body: serializedBody, createdAt: Date.now() });

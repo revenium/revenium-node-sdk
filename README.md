@@ -438,6 +438,8 @@ const chat = ai.chats.create({
 await chat.sendMessage({ message: "Hello!" });
 ```
 
+With `@google/genai` 3.4 or later, the `usageMetadata` of an `embedContent` call reaches the record only on clients created after the middleware import; embeddings on clients created before it are still metered, without that `usageMetadata`.
+
 Load the middleware and `@google/genai` the same way, both with `import` or both with `require`. Node gives each form its own copy of `@google/genai`, and the middleware meters only the copy that resolves the same way it was loaded, so a `require` of the middleware next to an `import` of `@google/genai`, or the reverse, meters nothing. `isGoogleGenAIPatched(ai)` reports whether your client is metered: it returns `false` for a client from a copy of `@google/genai` the middleware did not patch, and when the installed `@google/genai` lacks a request method the middleware meters. Called without a client, it checks the copy the middleware loaded.
 
 If you already call `trackGoogleUsageAsync()` for requests made on your own `GoogleGenAI` client, remove those calls when you upgrade: the import now meters these requests, and keeping both sends two records per request.
@@ -504,7 +506,7 @@ Enterprise wrapper for fal.ai's multi-modal platform (images, video, audio, LLM)
 
 The `metadata` parameter is optional on all methods and enables cost attribution (e.g., `{ subscriber: { id: '...' }, organizationName, traceId }`). It does not affect the fal.ai payload. See [Metadata Fields](#metadata-fields) for all supported options.
 
-**Queued jobs:** `fal.queue.submit` and `fal.queue.status` send nothing; `fal.queue.result` sends one record when the job's result is collected, and collecting the same job again from the same client sends nothing. Metadata passed to `result` overrides the metadata passed to `submit` one top-level field at a time: a `subscriber` passed to `result` replaces the whole `subscriber` passed to `submit`. A job whose result is never collected through `fal.queue.result`, including one delivered only by webhook, is not metered. When another process collects the result, it has neither the `submit` metadata nor the `submit` input: pass the metadata as the third argument and the job's input as `input` in the `result` options. Without that `input`, the billed quantity comes only from the result and the model defaults, so a Kling video submitted with `duration: "10"` is billed as 5 seconds, a per-character TTS job as 0 characters, and the requested image count, `resolution`, `aspect_ratio` and an input `model` are lost; the record's `requestTime` and `requestDuration` then cover only the `result` call, not the job. Each record carries the `Idempotency-Key` `fal-<requestId>`, so Revenium deduplicates a job collected more than once. Each client keeps the metadata of at most 1,000 submitted jobs, and only the input fields used for billing (`model`, `num_images`, `image_size`, `aspect_ratio`, `resolution`, `text`, `prompt`, `input` and the duration fields); since `text`, `prompt` and `input` can all be kept for the same job, the worst case is 1,000 × 3 × the size of the largest of them, about 300 MB with 100 KB prompts. Past 1,000 pending jobs, the oldest job is collected like one from another process, without its `submit` metadata and input.
+**Queued jobs:** `fal.queue.submit` and `fal.queue.status` send nothing; `fal.queue.result` sends one record when the job's result is collected, and collecting the same job again from the same client sends nothing. Metadata passed to `result` overrides the metadata passed to `submit` one top-level field at a time: a `subscriber` passed to `result` replaces the whole `subscriber` passed to `submit`. A job whose result is never collected through `fal.queue.result`, including one delivered only by webhook, is not metered. When another process collects the result, it has neither the `submit` metadata nor the `submit` input: pass the metadata as the third argument and the job's input as `input` in the `result` options. Without that `input`, the billed quantity comes only from the result and the model defaults, so a Kling video submitted with `duration: "10"` is billed as 5 seconds, a per-character TTS job as 0 characters, and the requested image count, `resolution`, `aspect_ratio`, an input `model` and the source image behind `sourceImageProvided` are lost; the record's `requestTime` and `requestDuration` then cover only the `result` call, not the job. Each record carries the `Idempotency-Key` `fal-<requestId>`, so Revenium deduplicates a job collected more than once. Each client keeps the metadata of at most 1,000 submitted jobs, and only the input fields used for billing (`model`, `num_images`, `image_size`, `aspect_ratio`, `resolution`, `text`, `prompt`, `input` and the duration fields), plus whether `image_url`, `image_urls` or `mask_url` was supplied, never their content; since `text`, `prompt` and `input` can all be kept for the same job, the worst case is 1,000 × 3 × the size of the largest of them, about 300 MB with 100 KB prompts. Past 1,000 pending jobs, the oldest job is collected like one from another process, without its `submit` metadata and input.
 
 **Media Type Routing:**
 
@@ -695,12 +697,15 @@ All fields are optional and can be set per-request via `usageMetadata`:
 | `squadName`                  | string  | Display name of the squad, max 256 chars                  |
 | `squadRole`                  | string  | Role of the agent within the squad, max 256 chars         |
 | `agentVersion`               | string  | Agent build that issued the request, max 64 chars         |
+| `sourceTransactionId`        | string  | Source transaction, max 100 chars (image) or 255 (video)  |
 
 A job id, whether from `usageMetadata`, a `JobContext` or `REVENIUM_AGENTIC_JOB_ID`, must start with a letter or digit, contain only letters, digits, `.`, `_` and `-`, be at most 255 characters, and not be `types` or `conversion-funnel`. A job id outside this format is dropped with a warning naming the id and where it came from, and the next source is used: usage metadata, then the job context, then the environment variable. When no source has a valid job id, the record is sent without one and keeps the job name, type and version supplied with the rejected ids, in the same order. A fal queue job or OpenAI background response submitted with a rejected job id follows the same rules where its result is collected: it keeps the job name, type and version supplied with that id unless the collecting job context has a valid job id.
 
 `skipReason` accepts `FREE_TIER`, `RATE_LIMITED`, `QUOTA_EXCEEDED`, `CONTENT_POLICY_VIOLATION`, `CAPACITY_UNAVAILABLE` and `SERVICE_UNAVAILABLE`. A `skipReason` outside this list, a `billingSkipped` that is not a boolean or an `errorCode` outside 100 to 599 is dropped with a warning naming the field, and the record is still sent. `skipReason` only stops billing together with `billingSkipped: true`. When the provider refuses a call, the SDK sends the provider's message as `errorReason`, cut to 255 characters, and its HTTP status as `errorCode`, keeping your `errorCode` when the provider error has no status; it never sets `billingSkipped` or `skipReason` itself.
 
 `squadId`, `squadName`, `squadRole` and `agentVersion` are sent on chat, embedding, image, audio and video records, not on tool events. `agentVersion` comes from the call's metadata, then the `agentVersion` config key, then `REVENIUM_AGENT_VERSION`, and is left out when none is set. A squad field longer than 256 characters or an `agentVersion` longer than 64, either one empty or not a string, is dropped with a warning naming the field rather than cut, since a cut value names a different squad or build, and the record is still sent.
+
+`sourceTransactionId` is sent on image and video records, never on chat, embedding or audio records, up to 100 characters on image records and 255 on video records. An empty value, one that is not a string or one longer than the limit of the record type is dropped with a warning rather than cut, since a cut value names a different transaction, and the record is still sent.
 
 `effort`, `promptId`, `promptLength`, `querySource`, `speed` and `subagentType` are sent only on chat and embedding records. `effort`, `speed` and `promptId` accept letters, digits, `_` and `-`; `querySource` and `subagentType` also accept `.` and `:`. A value outside these rules is dropped with a warning naming the field, and the record is still sent. The snake_case aliases `prompt_id`, `prompt_length`, `query_source` and `subagent_type` are also accepted.
 
@@ -760,6 +765,7 @@ Before every gated call, the middleware builds enforcement criteria from the req
 - on a department-scoped cost control, acts only when the caller is named in `departmentBudgetBlocks`, reporting the balance from `departmentBudgetBlockBalances`. The server has already resolved the `DEPARTMENT` row by naming the caller, so that row is skipped and the cost control's other filter rows are applied as usual: a department cap scoped to one provider or model covers only that traffic;
 - on a team-wide cost control, skips it where `breached === false` and otherwise acts on the rule-level `currentValue`;
 - logs a warning and continues past cost controls where `shadowMode === true` or `action ∈ {WARN_ONLY, THROTTLE}` — these are observation-only client-side; the server still enforces server-side throttling;
+- skips a cost control the installed SDK version cannot read, for example one with a newer budget period or action: it logs one warning naming it, does not check it before calls, and still applies the ones it can read. A skipped cost control does not keep a block learned from a metering reply in place, so a later refresh can lift that block while the cost control is still breached;
 - throws `CostLimitExceeded` on the first matching `BLOCK` cost control.
 
 The polled cost controls are checked first, so their error carries the full figures; a block reported on a metering reply is checked after them.
@@ -786,7 +792,7 @@ How the refusal surfaces differs on a few paths:
 - Anthropic `messages.stream()` and `beta.messages.create()` return synchronously, so they throw `CostLimitExceeded` synchronously instead of rejecting, and do not wait for the first cost control fetch after `Initialize()`.
 - On LiteLLM the patched `fetch` rejects with `CostLimitExceeded`. Called through the `openai` SDK, that surfaces as `APIConnectionError` with the `CostLimitExceeded` as its `cause`, after the SDK's own retries; every retry is refused too, so no attempt leaves the process. An OpenAI or Perplexity client pointed at the proxy does not meter that refusal as a failed call.
 
-The engine fails open: with a missing team ID, or before any cost control has loaded, `enforcePreCallRules` is a no-op and the request passes. Network outages, an unreachable Revenium API, or a parse error leave the cache untouched, so cost controls loaded earlier keep blocking until they are 300s old; after that they are no longer applied and requests pass until a fetch succeeds again. Enforcement errors never bubble to user code as metering failures.
+The engine fails open: with a missing team ID, or before any cost control has loaded, `enforcePreCallRules` is a no-op and the request passes. Network outages, an unreachable Revenium API, a parse error, or a `200` whose body holds no list of cost controls leave the cache untouched, so cost controls loaded earlier keep blocking until they are 300s old; after that they are no longer applied and requests pass until a fetch succeeds again. Enforcement errors never bubble to user code as metering failures.
 
 ### Error shape
 
@@ -879,7 +885,7 @@ console.log(page.blockedNow?.first, page.blockedNow?.nextOffset);
 
 `rule` takes a rule's hashed id, such as `mN3xpQz`, taken from `verdict.blockingRules[].ruleId` or `stack[].ruleId` of an earlier read. It is not `CostLimitExceeded.ruleId`, a string holding the numeric rule id that is empty when the block came from a metering reply; in that case omit `rule` and match `CostLimitExceeded.ruleName` against `stack[].name`. When that rule applies but your key may not see it, `linkedRuleHidden` is `true`.
 
-The response JSON is returned whole. `EnforcementCoverage` types its core (`subject`, `verdict`, `stack`, `blockedNow`, `whoCanHelp`, `linkedRuleHidden`) with enum fields as `string`, so values added in later releases still read; the other fields are present at runtime without a type.
+The response JSON is returned whole. `EnforcementCoverage` types its core (`subject`, `verdict`, `stack`, `blockedNow`, `whoCanHelp`, `linkedRuleHidden`). `stack[].section` and `stack[].periodEndAction` are typed with their current values and still accept values added in later releases; the other enum fields are typed as `string`, so new values still read. The other fields are present at runtime without a type.
 
 Each read does several lookups on the Revenium side and comes back with `Cache-Control: no-store`, so call it on demand to diagnose a block, not on every request.
 
@@ -950,6 +956,24 @@ for (const entry of history) {
 }
 ```
 
+### Job Transactions
+
+```typescript
+import { getJobTransactions, type JobTimelineResource } from "@revenium/middleware";
+
+let cursor: string | undefined;
+let page: JobTimelineResource;
+do {
+  page = await getJobTransactions("loan-app-123", undefined, { cursor });
+  for (const transaction of page.transactions) {
+    console.log(`${transaction.timestamp} ${transaction.model ?? ""} ${transaction.cost ?? 0}`);
+  }
+  cursor = page.cursor ?? undefined;
+} while (page.hasMore);
+```
+
+Each call returns one page of the job's transaction timeline, with `size` up to `1000`, which is also the default. `hasMore` tells whether another page follows and `cursor` selects it; the last page has `hasMore: false` and `cursor: null`. The cursor is opaque: pass it back unchanged, since a cursor the server cannot read rejects with a `400`. The response no longer carries the job's total; read `transactionCount` from `getJobROI` instead. Requires Revenium platform v2.30.0 or later; an older platform sends neither field, so the call returns `hasMore: false` and `cursor: null` and the loop above stops after the first page.
+
 ### Outcome Metrics
 
 ```typescript
@@ -974,6 +998,22 @@ while (page < totalPages) {
 Each call returns one page of the outcome metric values recorded for the job, with `size` up to `100`. A corrected value stays in the list with `active: false`; use `recordedAt` and `active` to pair it with its correction, since a correction is not guaranteed to list after the value it replaced. Read the pages after writes to the job have stopped, because a value recorded between two page reads can repeat or go missing. `value` is a JavaScript number, so a value with more than 15 significant digits loses precision.
 
 The read needs an API key with read or write scope (`rev_rk_` or `rev_sk_`), so pass a read key as `apiKey` or set `REVENIUM_WRITE_API_KEY`; without `apiKey` the write key is sent, and `reveniumApiKey` when no write key is set. A metering-only key (`rev_mk_`) is refused before the request is sent. Without Revenium configured, the read goes to the base URL in `REVENIUM_METERING_BASE_URL` or `REVENIUM_BASE_URL`. A response outside `2xx` rejects with `ReveniumApiError`, carrying `statusCode` and `responseBody`; for a `403` the message names the key scope first and then a key that cannot view the team, and a `404` means the job or the team was not found. Requires Revenium platform v2.30.0 or later.
+
+### Outcome Timeline
+
+```typescript
+import { getJobOutcomeTimeline } from "@revenium/middleware";
+
+const timeline = await getJobOutcomeTimeline("loan-app-123", { apiKey: readApiKey });
+for (const entry of timeline) {
+  const status = entry.superseded ? "superseded" : entry.derived ? "derived" : "recorded";
+  console.log(`${entry.timestamp} ${entry.key}=${entry.value} (${status})`);
+}
+```
+
+The call returns every outcome metric value of the job in one array, ordered by `timestamp`, so a correction recorded with an earlier time lists before the value it replaced. A replaced value stays in the list with `superseded: true`. The values Revenium computes come last: `expected_value` when the job type has a monetization rule and the job reported the rule's metric or at least one unit of work, and `time_saved_minutes` when the baseline in force when the job was created declares minutes per unit and the job reported at least one unit of work. Each comes with `derived: true` and a `formula` carrying its `expression`, the `inputs` it used and `baselineVersion`, the version of the baseline in force when the job was created, or `null` when the job type had none; recorded values have `formula: null`. A job with no values returns an empty array.
+
+The read needs an API key with read or write scope (`rev_rk_` or `rev_sk_`), passed as `apiKey` or set in `REVENIUM_WRITE_API_KEY`, since a metering-only key (`rev_mk_`) is refused before the request is sent. A response outside `2xx` rejects with `ReveniumApiError`; a `403` names the key scope first, and a `404` means the job or the team was not found. Requires Revenium platform v2.31.0 or later; an older platform answers this read with `404`.
 
 ### Job Type Economics, Baselines and Facts
 
@@ -1162,7 +1202,7 @@ const orgB = new ReveniumOpenAI(
 
 Every usage record raised through a client carries that client's API key, base URL and prompt-capture setting, resolved when the call starts. Reconfiguring the process while a call or a stream is in flight does not change where that call is reported.
 
-Settings the client leaves out fall back to the process configuration, so a client built with only `reveniumApiKey` keeps the `reveniumBaseUrl`, prompt-capture, retry and summary settings installed by `Initialize()`. A client metering under its own key does not inherit the process `reveniumTeamId`, since a team belongs to the organization that owns the key; set `reveniumTeamId` on the client to report under a team. The constructor validates the resulting configuration and throws on a missing or malformed Revenium API key.
+Settings the client leaves out fall back to the process configuration, so a client built with only `reveniumApiKey` keeps the `reveniumBaseUrl`, prompt-capture, retry and summary settings installed by `Initialize()`. A client metering under its own key does not inherit the process `reveniumTeamId`, since a team belongs to the organization that owns the key; set `reveniumTeamId` on the client to report under a team. The constructor validates the resulting configuration and throws on a Revenium API key that is missing or does not start with `hak_` or `rev_`. A key that contains a space, a line break or another character that is not visible ASCII does not stop the client: calls go on, and a warning says that usage is not being recorded.
 
 Supported per client: OpenAI, Azure OpenAI, Perplexity and fal.ai.
 

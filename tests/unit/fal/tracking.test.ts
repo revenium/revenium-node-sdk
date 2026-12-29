@@ -1,4 +1,11 @@
-import { createReveniumConfig, createMockFetch } from "../../helpers/fixtures";
+import {
+  createHeaderCheckingFetch,
+  createMockFetch,
+  createRecordingLogger,
+  createReveniumConfig,
+  keyWithInside,
+  leakedKeyParts,
+} from "../../helpers/fixtures";
 
 const originalFetch = global.fetch;
 
@@ -186,6 +193,118 @@ describe("sendFalMetrics IMAGE tracking", () => {
     const [detected, overridden] = mockFetch.mock.calls.map(([, init]) => JSON.parse(init.body));
     expect(detected.operationSubtype).toBe("upscale");
     expect(overridden.operationSubtype).toBe("edit");
+  });
+});
+
+describe("sendFalMetrics image fields at the top level", () => {
+  async function sendAndReadBody(call: Parameters<typeof sendFalMetrics>[0]) {
+    const mockFetch = createMockFetch();
+    global.fetch = mockFetch;
+    await sendFalMetrics(call);
+    return JSON.parse(mockFetch.mock.calls[0][1].body);
+  }
+
+  it.each([
+    {
+      endpointId: "fal-ai/clarity-upscaler",
+      input: { image_url: "https://example.com/in.png" },
+      sourceImageProvided: true,
+    },
+    {
+      endpointId: "fal-ai/qwen-image-edit",
+      input: { image_url: "https://example.com/in.png" },
+      sourceImageProvided: true,
+    },
+    {
+      endpointId: "fal-ai/flux-pro/v1/redux",
+      input: { image_urls: ["https://example.com/in.png"] },
+      sourceImageProvided: true,
+    },
+    {
+      endpointId: "fal-ai/ideogram/v3/remix",
+      input: { mask_url: "https://example.com/mask.png" },
+      sourceImageProvided: true,
+    },
+    { endpointId: "fal-ai/flux/dev", input: { prompt: "a cat" }, sourceImageProvided: false },
+    {
+      endpointId: "fal-ai/flux/dev",
+      input: { prompt: "a cat", image_url: " ", image_urls: [], mask_url: null },
+      sourceImageProvided: false,
+    },
+    {
+      endpointId: "fal-ai/flux/dev",
+      input: { prompt: "a cat", image_urls: ["", "https://example.com/in.png"] },
+      sourceImageProvided: true,
+    },
+  ])(
+    "reports sourceImageProvided $sourceImageProvided for $endpointId",
+    async ({ endpointId, input, sourceImageProvided }) => {
+      const body = await sendAndReadBody({
+        endpointId,
+        operationType: "IMAGE",
+        startTime: Date.now() - 2000,
+        duration: 2000,
+        input,
+        result: { images: [{ url: "https://example.com/out.png" }] },
+        isStreamed: false,
+      });
+
+      expect(body.sourceImageProvided).toBe(sourceImageProvided);
+      expect(body).not.toHaveProperty("format");
+      expect(body).not.toHaveProperty("revisedPromptProvided");
+    },
+  );
+
+  it("reports the source image of a queued call from its retained input", async () => {
+    const body = await sendAndReadBody({
+      endpointId: "fal-ai/flux/dev",
+      operationType: "IMAGE",
+      startTime: Date.now() - 2000,
+      duration: 2000,
+      input: retainMeteredInput({ image_url: "data:image/png;base64,AAAA" }),
+      result: { images: [{ url: "https://example.com/out.png" }] },
+      isStreamed: false,
+    });
+
+    expect(body.sourceImageProvided).toBe(true);
+  });
+
+  it("sends the source transaction on image and video records only", async () => {
+    const common = {
+      startTime: Date.now() - 2000,
+      duration: 2000,
+      input: { prompt: "hello", image_url: "https://example.com/in.png" },
+      isStreamed: false,
+      usageMetadata: { sourceTransactionId: "src-1" },
+    };
+    const videoSourceTransactionId = "s".repeat(200);
+
+    const image = await sendAndReadBody({
+      ...common,
+      endpointId: "fal-ai/flux-pro/kontext",
+      operationType: "IMAGE",
+      result: { images: [{ url: "https://example.com/out.png" }] },
+    });
+    const video = await sendAndReadBody({
+      ...common,
+      endpointId: "fal-ai/ltx-video/extend",
+      operationType: "VIDEO",
+      usageMetadata: { sourceTransactionId: videoSourceTransactionId },
+      result: { video: { url: "https://example.com/video.mp4" } },
+    });
+    const audio = await sendAndReadBody({
+      ...common,
+      endpointId: "fal-ai/chatterbox/text-to-speech",
+      operationType: "AUDIO",
+      result: { audio_url: "https://example.com/audio.mp3" },
+    });
+
+    expect(image.sourceTransactionId).toBe("src-1");
+    expect(video.sourceTransactionId).toBe(videoSourceTransactionId);
+    expect(audio).not.toHaveProperty("sourceTransactionId");
+    for (const body of [video, audio]) {
+      expect(body).not.toHaveProperty("sourceImageProvided");
+    }
   });
 });
 
@@ -537,6 +656,28 @@ describe("sendFalMetrics AUDIO tracking", () => {
     expect(body.billingUnit).toBe("PER_CHARACTER");
   });
 
+  it("bills a TTS call (kokoro) labeled realtime by input characters, priced as tts", async () => {
+    const mockFetch = createMockFetch();
+    global.fetch = mockFetch;
+
+    await sendFalMetrics({
+      endpointId: "fal-ai/kokoro/american-english",
+      operationType: "AUDIO",
+      startTime: Date.now() - 1500,
+      duration: 1500,
+      input: { prompt: "Hello from Revenium!", voice: "af_heart" },
+      result: { audio: { url: "https://example.com/audio.wav" } },
+      isStreamed: false,
+      usageMetadata: { operationSubtype: "realtime" },
+    });
+
+    const body = JSON.parse(mockFetch.mock.calls[0][1].body);
+    expect(body.characterCount).toBe(20);
+    expect(body.operationSubtype).toBe("tts");
+    expect(body.isRealtime).toBe(true);
+    expect(body.billingUnit).toBe("PER_CHARACTER");
+  });
+
   it("sends AUDIO payload for audio generation (music/sfx)", async () => {
     const mockFetch = createMockFetch();
     global.fetch = mockFetch;
@@ -769,6 +910,47 @@ describe("sendFalMetrics AUDIO tracking", () => {
 
     const body = JSON.parse(mockFetch.mock.calls[0][1].body);
     expect(body.operationSubtype).toBe("transcription");
+    expect(body.durationSeconds).toBe(1.2);
+  });
+
+  it("never bills the stated duration of a call labeled transcription whose transcript has no timing", async () => {
+    const mockFetch = createMockFetch();
+    global.fetch = mockFetch;
+
+    await sendFalMetrics({
+      endpointId: "fal-ai/kokoro/american-english",
+      operationType: "AUDIO",
+      startTime: Date.now() - 1000,
+      duration: 1000,
+      input: { prompt: "Hello", duration: 30 },
+      result: { text: "Hello" },
+      isStreamed: false,
+      usageMetadata: { operationSubtype: "transcription" },
+    });
+
+    const body = JSON.parse(mockFetch.mock.calls[0][1].body);
+    expect(body).not.toHaveProperty("durationSeconds");
+    expect(body.attributes).not.toHaveProperty("duration_seconds");
+  });
+
+  it("measures a transcription labeled realtime from its transcript, not its stated duration", async () => {
+    const mockFetch = createMockFetch();
+    global.fetch = mockFetch;
+
+    await sendFalMetrics({
+      endpointId: "fal-ai/whisper",
+      operationType: "AUDIO",
+      startTime: Date.now() - 1000,
+      duration: 1000,
+      input: { audio_url: "https://example.com/input.mp3", duration: 120 },
+      result: { text: "Hello", chunks: [{ timestamp: [0, 1.2] }] },
+      isStreamed: false,
+      usageMetadata: { operationSubtype: "realtime" },
+    });
+
+    const body = JSON.parse(mockFetch.mock.calls[0][1].body);
+    expect(body.operationSubtype).toBe("realtime");
+    expect(body.billingUnit).toBe("PER_SECOND");
     expect(body.durationSeconds).toBe(1.2);
   });
 
@@ -1331,15 +1513,34 @@ describe("sendFalMetrics credential alias", () => {
 });
 
 describe("retainMeteredInput", () => {
-  it("keeps the billed fields and drops media inputs", () => {
+  it("keeps the billed fields and only the presence of source images", () => {
     const retained = retainMeteredInput({
       prompt: "a horse running",
       duration: 5,
       num_images: 2,
       image_url: "data:image/png;base64,AAAA",
+      mask_url: "data:image/png;base64,BBBB",
+      reference_video_url: "https://example.com/in.mp4",
     });
 
-    expect(retained).toEqual({ prompt: "a horse running", duration: 5, num_images: 2 });
+    expect(retained).toEqual({
+      prompt: "a horse running",
+      duration: 5,
+      num_images: 2,
+      image_url: true,
+      mask_url: true,
+    });
+  });
+
+  it("keeps no presence marker for an empty source image", () => {
+    const retained = retainMeteredInput({
+      prompt: "a cat",
+      image_url: "",
+      image_urls: [" "],
+      mask_url: null,
+    });
+
+    expect(retained).toEqual({ prompt: "a cat" });
   });
 
   it("keeps the audio fields a queued speech call is metered with", () => {
@@ -1350,6 +1551,36 @@ describe("retainMeteredInput", () => {
       image_url: "data:image/png;base64,AAAA",
     });
 
-    expect(retained).toEqual({ language: "pt", voice: "af_heart", sample_rate: 24000 });
+    expect(retained).toEqual({
+      language: "pt",
+      voice: "af_heart",
+      sample_rate: 24000,
+      image_url: true,
+    });
+  });
+});
+
+describe("sendFalMetrics with a malformed key", () => {
+  it("reports the dropped record as not delivered", async () => {
+    const { setLogger } = await import("../../../src/_core/config/manager");
+    const { logger, entries } = createRecordingLogger();
+    setLogger(logger);
+    setConfig(createReveniumConfig({ reveniumApiKey: keyWithInside("\n") }));
+    const fetchMock = createHeaderCheckingFetch();
+    global.fetch = fetchMock;
+
+    const delivered = await sendFalMetrics({
+      endpointId: "fal-ai/flux/dev",
+      operationType: "IMAGE",
+      startTime: Date.now() - 2000,
+      duration: 2000,
+      input: { prompt: "a cat" },
+      result: { images: [] },
+      isStreamed: false,
+    });
+
+    expect(leakedKeyParts(entries)).toEqual([]);
+    expect(delivered).toBe(false);
+    expect(fetchMock.mock.calls.length).toBe(0);
   });
 });

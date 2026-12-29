@@ -82,9 +82,9 @@ export function resolveReportedCount(primary: unknown, fallback: unknown): numbe
  * Tolerant of missing/null/undefined input and of either shape being partially or
  * fully absent. For cache reads a non-zero Anthropic-native `cache_read_input_tokens`
  * wins; a native zero or an absent native field falls back to the OpenAI-normalized
- * `prompt_tokens_details.cached_tokens` (see `resolveReportedCount`). There is no
- * OpenAI-shape equivalent for cache creation, so `cacheCreationTokens` is only ever
- * populated from the Anthropic-native field.
+ * `prompt_tokens_details.cached_tokens` (see `resolveReportedCount`). `cacheCreationTokens`
+ * comes from the Anthropic-native field only: a caller that also reads OpenAI's
+ * `prompt_tokens_details.cache_write_tokens` must take it out with `inputWithoutCacheWrite`.
  *
  * Returns `undefined` (never `0`) for a field this usage object doesn't report.
  * A hardcoded `0` positively asserts "zero cache tokens were used," which is a
@@ -127,6 +127,27 @@ export function resolveTokenTotalsExcludingFoldedCache(
 
   const promptTokens = Math.max(0, totals.promptTokens - foldedTokens);
   return { ...totals, promptTokens, totalTokens: promptTokens + totals.completionTokens };
+}
+
+export function inputWithoutCacheWrite(inputTokens: number, cacheWriteTokens?: number): number {
+  if (!cacheWriteTokens || cacheWriteTokens <= 0) return inputTokens;
+  if (cacheWriteTokens > inputTokens) {
+    getLogger().warn("OpenAI cache-write tokens exceed input tokens, metering input unchanged", {
+      inputTokens,
+      cacheWriteTokens,
+    });
+    return inputTokens;
+  }
+  return inputTokens - cacheWriteTokens;
+}
+
+export function twelveHourCacheWriteShare(
+  share: unknown,
+  cacheWriteTokens?: number,
+): number | undefined {
+  const tokens = toDefinedNumber(share);
+  if (!cacheWriteTokens || tokens === undefined || !Number.isInteger(tokens)) return undefined;
+  return tokens >= 0 && tokens <= cacheWriteTokens ? tokens : undefined;
 }
 
 /**

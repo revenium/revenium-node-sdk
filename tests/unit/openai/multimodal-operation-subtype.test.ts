@@ -71,8 +71,15 @@ describe("OpenAI multimodal operationSubtype", () => {
     expect(payload.billingUnit).toBe("PER_CHARACTER");
   });
 
-  it("lets caller metadata override the speech subtype", async () => {
-    expect((await meterSpeech({ operationSubtype: "realtime" })).operationSubtype).toBe("realtime");
+  it("keeps the realtime flag of a speech call labeled realtime and prices it as tts", async () => {
+    const payload = await meterSpeech({ operationSubtype: "realtime" });
+
+    expect(payload.operationSubtype).toBe("tts");
+    expect(payload.isRealtime).toBe(true);
+    expect(payload.billingUnit).toBe("PER_CHARACTER");
+    expect(payload.characterCount).toBe(5);
+    expect(payload.durationSeconds).toBeUndefined();
+    expect(payload.attributes).not.toHaveProperty("actual_duration_seconds");
   });
 
   it("keeps tts when the caller override is not accepted", async () => {
@@ -152,25 +159,30 @@ describe("OpenAI multimodal operationSubtype", () => {
   });
 
   it.each([
-    ["generate", "generation"],
-    ["edit", "edit"],
-    ["createVariation", "variation"],
-  ])("meters images.%s as %s", async (method, expectedSubtype) => {
-    const create = jest.fn().mockResolvedValue({ data: [{ url: "https://example.com/1.png" }] });
-    const images = new middleware.ImagesInterface(
-      { generate: create, edit: create, createVariation: create } as never,
-      {} as never,
-      providerInfo,
-    );
+    ["generate", "generation", false, false],
+    ["edit", "edit", true, undefined],
+    ["createVariation", "variation", true, undefined],
+  ])(
+    "meters images.%s as %s",
+    async (method, expectedSubtype, sourceImageProvided, revisedPromptProvided) => {
+      const create = jest.fn().mockResolvedValue({ data: [{ url: "https://example.com/1.png" }] });
+      const images = new middleware.ImagesInterface(
+        { generate: create, edit: create, createVariation: create } as never,
+        {} as never,
+        providerInfo,
+      );
 
-    await (images as unknown as Record<string, (params: unknown) => Promise<unknown>>)[method]({
-      model: "dall-e-3",
-      prompt: "a cat",
-    });
-    await flushPromises();
+      await (images as unknown as Record<string, (params: unknown) => Promise<unknown>>)[method]({
+        model: "dall-e-3",
+        prompt: "a cat",
+      });
+      await flushPromises();
 
-    const payload = meteredPayload();
-    expect(payload.operationType).toBe("IMAGE");
-    expect(payload.operationSubtype).toBe(expectedSubtype);
-  });
+      const payload = meteredPayload();
+      expect(payload.operationType).toBe("IMAGE");
+      expect(payload.operationSubtype).toBe(expectedSubtype);
+      expect(payload.sourceImageProvided).toBe(sourceImageProvided);
+      expect(payload.revisedPromptProvided).toBe(revisedPromptProvided);
+    },
+  );
 });

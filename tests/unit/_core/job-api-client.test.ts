@@ -3,6 +3,11 @@ import {
   createMockFetch,
   createHungFetch,
   useIsolatedReveniumEnvironment,
+  captureFailure,
+  createHeaderCheckingFetch,
+  createRecordingLogger,
+  keyWithInside,
+  leakedKeyParts,
 } from "../../helpers/fixtures";
 import { DEFAULT_CONFIG, ENV_VARS } from "../../../src/_core/constants";
 import type {
@@ -22,6 +27,12 @@ import type {
   OutcomeMetricEntry,
   PeriodFactEntry,
 } from "../../../src/_core/types/jobs";
+import type {
+  JobFormula,
+  JobFormulaInput,
+  JobOutcomeTimelineEntry,
+  JobTransactionsParams,
+} from "../../../src";
 
 type JobApiClient = typeof import("../../../src/_core/jobs/job-api-client");
 
@@ -35,6 +46,7 @@ let getConversionFunnel: typeof import("../../../src/_core/jobs/job-api-client")
 let amendJobOutcome: typeof import("../../../src/_core/jobs/job-api-client").amendJobOutcome;
 let getJobOutcomeHistory: typeof import("../../../src/_core/jobs/job-api-client").getJobOutcomeHistory;
 let listJobOutcomeMetrics: typeof import("../../../src/_core/jobs/job-api-client").listJobOutcomeMetrics;
+let getJobOutcomeTimeline: typeof import("../../../src/_core/jobs/job-api-client").getJobOutcomeTimeline;
 let client: JobApiClient;
 let setConfig: typeof import("../../../src/_core/config/manager").setConfig;
 let resetConfig: typeof import("../../../src/_core/config/manager").resetConfig;
@@ -97,7 +109,8 @@ const mockTimeline: JobTimelineResource = {
       status: "SUCCESS",
     },
   ],
-  totalCount: 1,
+  hasMore: false,
+  cursor: null,
 };
 
 const mockFunnel: ConversionFunnelResource = {
@@ -131,6 +144,7 @@ beforeEach(async () => {
   amendJobOutcome = client.amendJobOutcome;
   getJobOutcomeHistory = client.getJobOutcomeHistory;
   listJobOutcomeMetrics = client.listJobOutcomeMetrics;
+  getJobOutcomeTimeline = client.getJobOutcomeTimeline;
   setConfig = manager.setConfig;
   resetConfig = manager.resetConfig;
 });
@@ -697,6 +711,86 @@ describe("getJobTransactions", () => {
 
     await expect(getJobTransactions("job-123")).rejects.toThrow("not found");
   });
+
+  it("sends cursor and size as query parameters only when they are given", async () => {
+    setConfig(createReveniumConfig({ reveniumTeamId: "team-1" }));
+    const mockFetch = createMockFetch({ json: () => Promise.resolve(mockTimeline) });
+    global.fetch = mockFetch;
+
+    const params: JobTransactionsParams = { cursor: "abc", size: 50 };
+
+    await getJobTransactions("job-123");
+    await getJobTransactions("job-123", undefined, params);
+
+    const [[firstPageUrl], [nextPageUrl]] = mockFetch.mock.calls;
+    expect(firstPageUrl).toMatch(
+      /\/profitstream\/v2\/api\/jobs\/job-123\/transactions\?teamId=team-1$/,
+    );
+    expect(nextPageUrl).toContain("cursor=abc");
+    expect(nextPageUrl).toContain("size=50");
+  });
+
+  it("sends an opaque cursor unchanged, only URI-encoded", async () => {
+    setConfig(createReveniumConfig({ reveniumTeamId: "team-1" }));
+    const mockFetch = createMockFetch({ json: () => Promise.resolve(mockTimeline) });
+    global.fetch = mockFetch;
+
+    await getJobTransactions("job-123", undefined, { cursor: "MTc2|ab+/=" });
+
+    const [url] = mockFetch.mock.calls[0];
+    expect(new URL(url).searchParams.get("cursor")).toBe("MTc2|ab+/=");
+  });
+
+  it("returns hasMore false and cursor null when an older platform omits both", async () => {
+    setConfig(createReveniumConfig({ reveniumTeamId: "team-1" }));
+    const legacyPage = { transactions: mockTimeline.transactions, totalCount: 1 };
+    global.fetch = createMockFetch({ jsonBody: legacyPage });
+
+    const result = await getJobTransactions("job-123");
+
+    expect(result).toEqual({ ...legacyPage, hasMore: false, cursor: null });
+  });
+
+  it("walks every page of a 2,500-transaction job by following hasMore and cursor", async () => {
+    setConfig(createReveniumConfig({ reveniumTeamId: "team-1" }));
+    const storedTransactionIds = Array.from({ length: 2500 }, (_, index) => `txn-${index}`);
+    const serverPageSize = 1000;
+    const fakeServer = createMockFetch().mockImplementation((requestUrl: string) => {
+      const offset = Number(new URL(requestUrl).searchParams.get("cursor") ?? 0);
+      const nextOffset = offset + serverPageSize;
+      const hasMore = nextOffset < storedTransactionIds.length;
+      const page: JobTimelineResource = {
+        transactions: storedTransactionIds
+          .slice(offset, nextOffset)
+          .map((transactionId) => ({ transactionId, timestamp: "2026-03-17T10:00:00Z" })),
+        hasMore,
+        cursor: hasMore ? String(nextOffset) : null,
+      };
+      return createMockFetch({ jsonBody: page })();
+    });
+    global.fetch = fakeServer;
+
+    const pageLimit = 5;
+    const responses: JobTimelineResource[] = [];
+    let cursor: string | undefined;
+    let response: JobTimelineResource;
+    do {
+      response = await getJobTransactions("job-123", undefined, { cursor });
+      responses.push(response);
+      cursor = response.cursor ?? undefined;
+    } while (response.hasMore && responses.length < pageLimit);
+
+    const receivedIds = new Set(
+      responses.flatMap((page) => page.transactions.map((event) => event.transactionId)),
+    );
+    expect(receivedIds.size).toBe(2500);
+    expect(fakeServer).toHaveBeenCalledTimes(3);
+    const requestedUrls = fakeServer.mock.calls.map(([requestUrl]) => requestUrl);
+    expect(requestedUrls[0]).not.toContain("cursor=");
+    expect(new URL(requestedUrls[1]).searchParams.get("cursor")).toBe(responses[0].cursor);
+    expect(new URL(requestedUrls[2]).searchParams.get("cursor")).toBe(responses[1].cursor);
+    expect(responses[2]).toMatchObject({ hasMore: false, cursor: null });
+  });
 });
 
 describe("getConversionFunnel", () => {
@@ -1163,6 +1257,167 @@ describe("listJobOutcomeMetrics", () => {
   });
 });
 
+describe("getJobOutcomeTimeline", () => {
+  const unitsInput: JobFormulaInput = {
+    name: "units",
+    value: 600,
+    unit: "loans",
+    provenance: "MEASURED",
+  };
+  const expectedValueFormula: JobFormula = {
+    expression: "units × value per unit",
+    inputs: [unitsInput, { name: "valuePerUnit", value: 2, unit: "USD", provenance: "DECLARED" }],
+    baselineVersion: 2,
+  };
+  const supersededEntry: JobOutcomeTimelineEntry = {
+    timestamp: "2026-12-10T12:00:00Z",
+    key: "units",
+    value: 500,
+    provenance: "MEASURED",
+    recordedBy: "sdk",
+    reason: null,
+    source: "SDK",
+    derived: false,
+    superseded: true,
+    formula: null,
+  };
+  const mockTimelineEntries: JobOutcomeTimelineEntry[] = [
+    supersededEntry,
+    {
+      ...supersededEntry,
+      timestamp: "2026-12-11T08:00:00Z",
+      value: 600,
+      reason: "recount",
+      superseded: false,
+    },
+    {
+      timestamp: "2026-12-11T08:00:00Z",
+      key: "expected_value",
+      value: 1200,
+      provenance: "DERIVED",
+      recordedBy: "revenium",
+      reason: null,
+      source: "job_type",
+      derived: true,
+      superseded: false,
+      formula: expectedValueFormula,
+    },
+    {
+      timestamp: "2026-12-11T08:00:00Z",
+      key: "time_saved_minutes",
+      value: 9000,
+      provenance: "DERIVED",
+      recordedBy: "revenium",
+      reason: null,
+      source: "pre_ai_baseline",
+      derived: true,
+      superseded: false,
+      formula: {
+        expression: "units × baseline minutes per unit",
+        inputs: [
+          unitsInput,
+          {
+            name: "baselineMinutesPerUnit",
+            value: 15,
+            unit: "minutes",
+            provenance: "CUSTOMER_DECLARED",
+          },
+        ],
+        baselineVersion: 2,
+      },
+    },
+  ];
+
+  it("requests the job's outcome timeline with teamId", async () => {
+    setConfig(createReveniumConfig({ reveniumTeamId: "team-1" }));
+    const mockFetch = createMockFetch({ jsonBody: [] });
+    global.fetch = mockFetch;
+
+    await getJobOutcomeTimeline("job 1/a");
+
+    const [url, options] = mockFetch.mock.calls[0];
+    expect(url).toMatch(
+      /\/profitstream\/v2\/api\/jobs\/job%201%2Fa\/outcome\/timeline\?teamId=team-1$/,
+    );
+    expect(options.method).toBe("GET");
+    expect(options.headers["x-api-key"]).toBe(createReveniumConfig().reveniumApiKey);
+  });
+
+  it("returns the timeline body unchanged", async () => {
+    setConfig(createReveniumConfig({ reveniumTeamId: "team-1" }));
+    global.fetch = createMockFetch({ jsonBody: mockTimelineEntries });
+
+    const result = await getJobOutcomeTimeline("job-123");
+
+    expect(result).toEqual(mockTimelineEntries);
+  });
+
+  it("returns an empty timeline when the job has no values", async () => {
+    setConfig(createReveniumConfig({ reveniumTeamId: "team-1" }));
+    global.fetch = createMockFetch({ jsonBody: [] });
+
+    const result = await getJobOutcomeTimeline("job-123");
+
+    expect(result).toEqual([]);
+  });
+
+  it("sends the apiKey and teamId given", async () => {
+    setConfig(createReveniumConfig({ reveniumTeamId: "team-1" }));
+    const mockFetch = createMockFetch({ jsonBody: [] });
+    global.fetch = mockFetch;
+
+    await getJobOutcomeTimeline("job-123", { teamId: "other", apiKey: "rev_rk_read" });
+
+    const [url, options] = mockFetch.mock.calls[0];
+    expect(url).toMatch(/\/jobs\/job-123\/outcome\/timeline\?teamId=other$/);
+    expect(options.headers["x-api-key"]).toBe("rev_rk_read");
+  });
+
+  it("is exported from the package root", async () => {
+    const packageRoot = await import("../../../src");
+
+    expect(packageRoot.getJobOutcomeTimeline).toBeInstanceOf(Function);
+    expect(packageRoot.getJobOutcomeTimeline).toBe(getJobOutcomeTimeline);
+  });
+
+  it("names the key scope first on 403", async () => {
+    setConfig(createReveniumConfig({ reveniumTeamId: "team-1" }));
+    const body = { status: 403, error: "Forbidden" };
+    global.fetch = createMockFetch({
+      ok: false,
+      status: 403,
+      statusText: "Forbidden",
+      jsonBody: body,
+    });
+
+    const error = await getJobOutcomeTimeline("job-123").catch((caught: unknown) => caught);
+
+    expect(error).toMatchObject({
+      name: "ReveniumApiError",
+      statusCode: 403,
+      responseBody: JSON.stringify(body),
+    });
+    expect((error as Error).message).toMatch(
+      /^Failed to get outcome timeline for job-123: 403 Forbidden\. The API key needs read or write scope/,
+    );
+  });
+
+  it("throws on 404", async () => {
+    setConfig(createReveniumConfig({ reveniumTeamId: "team-1" }));
+    const mockFetch = createMockFetch({ ok: false, status: 404, statusText: "Not Found" });
+    global.fetch = mockFetch;
+
+    const error = await getJobOutcomeTimeline("job-123").catch((caught: unknown) => caught);
+
+    expect(error).toMatchObject({
+      name: "ReveniumApiError",
+      statusCode: 404,
+      message: "Failed to get outcome timeline for job-123: not found",
+    });
+    expect(mockFetch).toHaveBeenCalledTimes(1);
+  });
+});
+
 describe("reportJobOutcome with outcome metrics", () => {
   it("sends the metrics and the outcome reason with the outcome", async () => {
     setConfig(createReveniumConfig({ reveniumTeamId: "team-1" }));
@@ -1395,5 +1650,103 @@ describe("job type economics, baselines and facts", () => {
     ] as const) {
       expect(packageRoot[name]).toBe(client[name]);
     }
+  });
+});
+
+describe("job calls with a malformed key", () => {
+  const teamId = "Ol3wbl";
+  const unusableKey = () => keyWithInside("\n");
+
+  it.each([
+    [
+      "metering key from the environment",
+      () => {
+        process.env[ENV_VARS.REVENIUM_API_KEY] = unusableKey();
+        return getJob("job-123", teamId);
+      },
+    ],
+    [
+      "write key from the environment",
+      () => {
+        process.env[ENV_VARS.WRITE_API_KEY] = unusableKey();
+        return getJob("job-123", teamId);
+      },
+    ],
+    [
+      "write key from config",
+      () => {
+        setConfig(createReveniumConfig({ reveniumWriteApiKey: unusableKey() }));
+        return getJob("job-123", teamId);
+      },
+    ],
+    [
+      "per-call apiKey",
+      () => {
+        setConfig(createReveniumConfig());
+        return listJobOutcomeMetrics("job-123", { teamId, apiKey: unusableKey() });
+      },
+    ],
+    [
+      "per-call apiKey with a space inside",
+      () => {
+        setConfig(createReveniumConfig());
+        return listJobOutcomeMetrics("job-123", { teamId, apiKey: keyWithInside(" ") });
+      },
+    ],
+  ])("refuses a malformed key and returns no part of it (%s)", async (_name, call) => {
+    const { setLogger } = await import("../../../src/_core/config/manager");
+    const { logger, entries } = createRecordingLogger();
+    setLogger(logger);
+    const fetchMock = createHeaderCheckingFetch();
+    global.fetch = fetchMock;
+
+    const error = await captureFailure(call);
+
+    expect(error?.name).toBe("ConfigurationError");
+    expect(leakedKeyParts(error, entries)).toEqual([]);
+    expect(fetchMock.mock.calls.length).toBe(0);
+  });
+
+  it("refuses a write key made of whitespace only without sending it", async () => {
+    setConfig(createReveniumConfig({ reveniumWriteApiKey: " \n " }));
+    const fetchMock = createHeaderCheckingFetch();
+    global.fetch = fetchMock;
+
+    const error = await captureFailure(() => getJob("job-123", teamId));
+
+    expect(error?.name).toBe("ConfigurationError");
+    expect(fetchMock.mock.calls.length).toBe(0);
+  });
+
+  it("sends a write key without the whitespace around it", async () => {
+    const writeKey = ["rev", "sk", "sampletenant", "plainwords"].join("_");
+    setConfig(createReveniumConfig({ reveniumWriteApiKey: `\u00a0${writeKey}\n` }));
+    const fetchMock = createHeaderCheckingFetch();
+    global.fetch = fetchMock;
+
+    const error = await captureFailure(() => getJob("job-123", teamId));
+
+    expect(error?.name).toBeUndefined();
+    expect(fetchMock.mock.calls[0][1].headers["x-api-key"] === writeKey).toBe(true);
+  });
+
+  it("keeps the metering configuration when only the write key is unusable", async () => {
+    const { sendToolEvent } = await import("../../../src/_core/tool-metering/tool-api-client");
+    const config = createReveniumConfig({ reveniumWriteApiKey: unusableKey() });
+    const fetchMock = createHeaderCheckingFetch();
+    global.fetch = fetchMock;
+
+    setConfig(config);
+    await sendToolEvent({
+      transactionId: "txn-tool-001",
+      toolId: "test-tool",
+      durationMs: 100,
+      success: true,
+      timestamp: new Date().toISOString(),
+      middlewareSource: "revenium-node",
+    });
+
+    expect(fetchMock.mock.calls.length).toBe(1);
+    expect(fetchMock.mock.calls[0][1].headers["x-api-key"] === config.reveniumApiKey).toBe(true);
   });
 });

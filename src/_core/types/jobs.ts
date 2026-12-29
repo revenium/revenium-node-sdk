@@ -83,6 +83,32 @@ export interface JobOutcomeMetric {
   active: boolean;
 }
 
+export interface JobFormulaInput {
+  name: string;
+  value: number;
+  unit: string | null;
+  provenance: string;
+}
+
+export interface JobFormula {
+  expression: string;
+  inputs: JobFormulaInput[];
+  baselineVersion: number | null;
+}
+
+export interface JobOutcomeTimelineEntry {
+  timestamp: string;
+  key: string;
+  value: number;
+  provenance: OutcomeMetricProvenance;
+  recordedBy: string;
+  reason: string | null;
+  source: string;
+  derived: boolean;
+  superseded: boolean;
+  formula: JobFormula | null;
+}
+
 export interface PeriodFactEntry {
   periodStart: string;
   periodEnd: string;
@@ -243,7 +269,10 @@ export interface JobTimelineEvent {
 
 export interface JobTimelineResource {
   transactions: JobTimelineEvent[];
-  totalCount: number;
+  hasMore: boolean;
+  cursor: string | null;
+  /** @deprecated Use JobROIResource.transactionCount from getJobROI instead */
+  totalCount?: number;
 }
 
 export interface ConversionFunnelResource {
@@ -267,6 +296,11 @@ export interface ListJobsParams {
 
 export interface ListJobOutcomeMetricsParams {
   page?: number;
+  size?: number;
+}
+
+export interface JobTransactionsParams {
+  cursor?: string;
   size?: number;
 }
 

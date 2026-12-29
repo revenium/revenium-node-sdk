@@ -182,6 +182,7 @@ describe("mapGoogleUsageMetadata", () => {
       requestedServiceTier: "priority",
       actualServiceTier: "default",
       idempotencyKey: "idem-1",
+      sourceTransactionId: "img-src-1",
       skillName: "lead-qualification",
       skillSource: "projectSettings",
       skillKind: "workflow",

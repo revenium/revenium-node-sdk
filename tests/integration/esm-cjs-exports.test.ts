@@ -11,6 +11,7 @@ import {
 import { tmpdir } from "os";
 import { dirname, join } from "path";
 import { pathToFileURL } from "url";
+import ts from "typescript";
 
 const ROOT = join(__dirname, "../..");
 const distCjs = join(ROOT, "dist/cjs");
@@ -19,6 +20,7 @@ const distEsm = join(ROOT, "dist/esm");
 interface PackageManifest {
   name: string;
   exports: Record<string, { import: { default: string }; require: { default: string } }>;
+  sideEffects: string[];
 }
 
 const pkg: PackageManifest = JSON.parse(readFileSync(join(ROOT, "package.json"), "utf-8"));
@@ -169,6 +171,16 @@ describe("CJS .env loading", () => {
   });
 });
 
+function actsOnImport(subpath: string): boolean {
+  const entry = join(ROOT, pkg.exports[subpath].import.default);
+  const { statements } = ts.createSourceFile(
+    entry,
+    readFileSync(entry, "utf-8"),
+    ts.ScriptTarget.ES2020,
+  );
+  return statements.some(ts.isExpressionStatement);
+}
+
 describe("package.json exports map", () => {
   it("defines exactly the tested entry points", () => {
     expect(Object.keys(pkg.exports).sort()).toEqual([...EXPORTED_SUBPATHS].sort());
@@ -177,5 +189,13 @@ describe("package.json exports map", () => {
       expect(pkg.exports[entry].import).toBeDefined();
       expect(pkg.exports[entry].require).toBeDefined();
     }
+  });
+
+  it("declares exactly the entry points that act on import as having side effects", () => {
+    const keptByBundlers = EXPORTED_SUBPATHS.filter(actsOnImport).map((subpath) =>
+      pkg.exports[subpath].import.default.replace("/esm/", "/*/"),
+    );
+
+    expect([...pkg.sideEffects].sort()).toEqual(keptByBundlers.sort());
   });
 });
