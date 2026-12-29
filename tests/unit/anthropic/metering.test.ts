@@ -15,6 +15,7 @@ import {
   createJsonResponse,
   drain,
   installRoutingFetch,
+  settle,
   waitForMetering,
   type MeteringBody,
 } from "../../helpers/fixtures";
@@ -202,6 +203,136 @@ describe("Anthropic messages the provider refuses", () => {
     expect(body).not.toHaveProperty("errorCode");
     expect(body).not.toHaveProperty("errorReason");
   });
+});
+
+const SCHEMA_ENFORCEMENT_FAILED = "schema_enforcement_failed";
+
+const REPORTED_USAGE = {
+  cache_creation_input_tokens: 25,
+  cache_read_input_tokens: 15,
+  output_tokens_details: { thinking_tokens: 3 },
+};
+
+const REPORTED_TOKEN_COUNTS = {
+  inputTokenCount: 10,
+  outputTokenCount: 5,
+  cacheCreationTokenCount: 25,
+  cacheReadTokenCount: 15,
+  reasoningTokenCount: 3,
+};
+
+type AnthropicClient = ReturnType<typeof harness.createClient>;
+
+async function installSpyLogger(): Promise<jest.Mocked<Logger>> {
+  const { setLogger } = await import("../../../src/_core/config/manager");
+  const logger = { debug: jest.fn(), info: jest.fn(), warn: jest.fn(), error: jest.fn() };
+  setLogger(logger);
+  return logger;
+}
+
+describe("Anthropic calls stopped because the output broke the requested schema", () => {
+  let logger: jest.Mocked<Logger>;
+
+  beforeEach(async () => {
+    logger = await installSpyLogger();
+  });
+
+  it.each<[string, () => Response, (client: AnthropicClient) => Promise<unknown>]>([
+    [
+      "messages.create",
+      jsonResponseWithUsage(REPORTED_USAGE, SCHEMA_ENFORCEMENT_FAILED),
+      (client) => client.messages.create(REQUEST as never),
+    ],
+    [
+      "messages.create with stream: true",
+      sseResponseWithUsage(REPORTED_USAGE, SCHEMA_ENFORCEMENT_FAILED),
+      async (client) =>
+        drain(
+          (await client.messages.create({
+            ...REQUEST,
+            stream: true,
+          } as never)) as unknown as AsyncIterable<unknown>,
+        ),
+    ],
+    [
+      "messages.stream",
+      sseResponseWithUsage(REPORTED_USAGE, SCHEMA_ENFORCEMENT_FAILED),
+      (client) =>
+        drain(client.messages.stream(REQUEST as never) as unknown as AsyncIterable<unknown>),
+    ],
+    [
+      "beta.messages.create",
+      jsonResponseWithUsage(REPORTED_USAGE, SCHEMA_ENFORCEMENT_FAILED),
+      (client) => client.beta.messages.create(REQUEST as never),
+    ],
+  ])(
+    "records %s as ERROR with the reported tokens and no unknown stop reason warning",
+    async (_path, providerResponse, call) => {
+      const bodies = installRoutingFetch(providerResponse);
+
+      await call(harness.createClient(DIRECT_BASE_URL));
+
+      expect(await waitForMetering(bodies)).toMatchObject({
+        stopReason: "ERROR",
+        ...REPORTED_TOKEN_COUNTS,
+      });
+      expect(logger.warn).not.toHaveBeenCalledWith(expect.stringContaining("Unknown stop reason"));
+    },
+  );
+});
+
+const SERVER_TIMEOUT = "server_timeout";
+
+describe("Anthropic beta calls stopped at the server timeout", () => {
+  let logger: jest.Mocked<Logger>;
+
+  beforeEach(async () => {
+    logger = await installSpyLogger();
+  });
+
+  it.each<[string, boolean, () => Response, (client: AnthropicClient) => Promise<unknown>]>([
+    [
+      "beta.messages.create",
+      false,
+      jsonResponseWithUsage(REPORTED_USAGE, SERVER_TIMEOUT),
+      (client) => client.beta.messages.create(REQUEST as never),
+    ],
+    [
+      "beta.messages.create with stream: true",
+      true,
+      sseResponseWithUsage(REPORTED_USAGE, SERVER_TIMEOUT),
+      async (client) =>
+        drain(
+          (await client.beta.messages.create({
+            ...REQUEST,
+            stream: true,
+          } as never)) as unknown as AsyncIterable<unknown>,
+        ),
+    ],
+    [
+      "beta.messages.stream",
+      true,
+      sseResponseWithUsage(REPORTED_USAGE, SERVER_TIMEOUT),
+      (client) =>
+        drain(client.beta.messages.stream(REQUEST as never) as unknown as AsyncIterable<unknown>),
+    ],
+  ])(
+    "records %s once as TIMEOUT with the reported tokens and no unknown stop reason warning",
+    async (_path, isStreamed, providerResponse, call) => {
+      const bodies = installRoutingFetch(providerResponse);
+
+      await call(harness.createClient(DIRECT_BASE_URL));
+
+      expect(await waitForMetering(bodies)).toMatchObject({
+        stopReason: "TIMEOUT",
+        isStreamed,
+        ...REPORTED_TOKEN_COUNTS,
+      });
+      await settle();
+      expect(bodies).toHaveLength(1);
+      expect(logger.warn).not.toHaveBeenCalledWith(expect.stringContaining("Unknown stop reason"));
+    },
+  );
 });
 
 interface MeteredCallPath {

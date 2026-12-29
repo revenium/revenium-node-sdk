@@ -9,6 +9,7 @@ import { withRetry, HttpError, parseRetryAfter } from "../resilience/retry.js";
 import { withMeteringTimeout } from "../resilience/request-timeout.js";
 import { getErrorMessage } from "../resilience/error-handler.js";
 import { bufferForRetry } from "./buffer.js";
+import { sendableApiKeyOrWarn } from "./metering-context.js";
 import type { EnforcementCriteria } from "../enforcement/evaluator.js";
 import { applyMeteringReply } from "../enforcement/metering-blocks.js";
 
@@ -26,7 +27,7 @@ async function readMeteringReply(response: Response): Promise<unknown> {
 export async function sendToRevenium(
   payload: ReveniumPayload,
   enforcementScope?: EnforcementCriteria,
-): Promise<void> {
+): Promise<"key-unusable" | void> {
   const config = resolveConfig();
   const logger = getLogger();
 
@@ -34,6 +35,9 @@ export async function sendToRevenium(
     logger.warn("Revenium configuration not found, skipping tracking");
     return;
   }
+
+  const apiKey = sendableApiKeyOrWarn(config.reveniumApiKey);
+  if (apiKey === null) return "key-unusable";
 
   let endpoint: string = API_ENDPOINTS.AI_COMPLETIONS;
   if (payload.operationType === "IMAGE") {
@@ -53,7 +57,7 @@ export async function sendToRevenium(
   const headers: Record<string, string> = {
     "Content-Type": "application/json",
     Accept: "application/json",
-    "x-api-key": config.reveniumApiKey,
+    "x-api-key": apiKey,
     "Idempotency-Key": resolvedIdempotencyKey,
   };
   const serializedBody = JSON.stringify(body);

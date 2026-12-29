@@ -1,7 +1,50 @@
 import { validateConfig } from "../../../src/_core/config/validator";
-import { createReveniumConfig } from "../../helpers/fixtures";
+import {
+  captureFailure,
+  createReveniumConfig,
+  keyWithInside,
+  MALFORMED_KEY_SHAPES,
+  malformedKeyWith,
+} from "../../helpers/fixtures";
+
+const failureOfKey = (reveniumApiKey: string) =>
+  captureFailure(() => validateConfig(createReveniumConfig({ reveniumApiKey })));
 
 describe("validateConfig", () => {
+  it.each([
+    ["line feed", "\n"],
+    ["carriage return", "\r"],
+    ["NUL", "\0"],
+    ["character above 255", "\u0100"],
+  ])("does not stop the caller on a malformed key (%s)", async (_name, character) => {
+    const error = await failureOfKey(keyWithInside(character));
+
+    expect(error?.name).toBeUndefined();
+  });
+
+  it.each(MALFORMED_KEY_SHAPES)("does not stop the caller on a key with %s", async (shape) => {
+    const error = await failureOfKey(malformedKeyWith(shape));
+
+    expect(error?.name).toBeUndefined();
+  });
+
+  it.each([
+    ["trailing line feed", "", "\n"],
+    ["trailing carriage return and line feed", "", "\r\n"],
+    ["leading space", " ", ""],
+    ["no-break space at both ends", "\u00a0", "\u00a0"],
+  ])("accepts a key with whitespace at an end (%s)", async (_name, before, after) => {
+    const error = await failureOfKey(`${before}${createReveniumConfig().reveniumApiKey}${after}`);
+
+    expect(error?.name).toBeUndefined();
+  });
+
+  it("still refuses a key made of whitespace only", async () => {
+    const error = await failureOfKey(" \n ");
+
+    expect(error?.message).toContain("Invalid Revenium API key format");
+  });
+
   it("accepts a valid config", () => {
     expect(() => validateConfig(createReveniumConfig())).not.toThrow();
   });

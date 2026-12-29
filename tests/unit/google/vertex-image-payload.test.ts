@@ -135,4 +135,39 @@ describe("Vertex image metering payload", () => {
       expect(payload.operationSubtype).toBe("inpainting");
     });
   });
+
+  describe("image fields at the top level", () => {
+    const buildVertexImage = (
+      subtype: Parameters<typeof buildImagePayload>[0],
+      usageMetadata?: Parameters<typeof mapGoogleUsageMetadata>[0],
+    ) =>
+      buildImagePayload(
+        subtype,
+        { data: [{ bytesBase64Encoded: "abc" }] },
+        { n: 1, model: "imagen-3.0-capability-001", quality: "standard" },
+        baseArgs.startTime,
+        baseArgs.duration,
+        baseArgs.provider,
+        baseArgs.modelSource,
+        baseArgs.middlewareSource,
+        mapGoogleUsageMetadata(usageMetadata),
+      );
+
+    it.each([
+      { subtype: "edit", sourceImageProvided: true },
+      { subtype: "upscale", sourceImageProvided: true },
+      { subtype: "generation", sourceImageProvided: false },
+    ] as const)(
+      "reports sourceImageProvided $sourceImageProvided for $subtype",
+      ({ subtype, sourceImageProvided }) => {
+        expect(buildVertexImage(subtype).sourceImageProvided).toBe(sourceImageProvided);
+      },
+    );
+
+    it("sends the source transaction from Google usage metadata", () => {
+      expect(
+        buildVertexImage("edit", { sourceTransactionId: "img-src-1" }).sourceTransactionId,
+      ).toBe("img-src-1");
+    });
+  });
 });

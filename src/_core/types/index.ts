@@ -68,6 +68,7 @@ export interface UsageMetadata {
   requestedServiceTier?: string;
   actualServiceTier?: string;
   idempotencyKey?: string;
+  sourceTransactionId?: string;
   skillName?: string;
   skillSource?: string;
   skillKind?: string;
@@ -200,6 +201,10 @@ export interface ReveniumPayload {
   resolution?: string;
   quality?: string;
   style?: string;
+  format?: string;
+  sourceImageProvided?: boolean;
+  sourceTransactionId?: string;
+  revisedPromptProvided?: boolean;
   characterCount?: number;
   billingUnit?: string;
   inputAudioTokenCount?: number;

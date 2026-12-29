@@ -1,6 +1,6 @@
 {
   "name": "@revenium/middleware",
-  "version": "2.3.0",
+  "version": "2.4.0",
   "description": "Unified Revenium middleware for AI provider usage tracking - OpenAI, Anthropic, Google, Perplexity, LiteLLM, fal.ai",
   "main": "dist/cjs/index.js",
   "module": "dist/esm/index.js",
@@ -249,7 +249,8 @@
     "ts-node": "^10.9.2",
     "tsx": "^4.20.6",
     "typescript": "^5.0.0",
-    "typescript-eslint": "^8.56.1"
+    "typescript-eslint": "^8.56.1",
+    "webpack": "5.114.3"
   },
   "files": [
     "dist/**/*",
@@ -259,6 +260,7 @@
     "LICENSE"
   ],
   "sideEffects": [
+    "./dist/*/anthropic/index.js",
     "./dist/*/google/genai/index.js",
     "./dist/*/google/vertex/index.js"
   ],

@@ -1,4 +1,5 @@
 import { getConfig } from "../config/manager.js";
+import { requireSendableApiKey } from "../config/validator.js";
 import { API_ENDPOINTS, DEFAULT_CONFIG, HTTP_FORBIDDEN } from "../constants.js";
 import { ConfigurationError, ReveniumApiError } from "../resilience/error-handler.js";
 import type {
@@ -56,6 +57,8 @@ export async function getEnforcementCoverage(
     );
   }
 
+  const apiKey = requireSendableApiKey(options.apiKey ?? config.reveniumApiKey);
+
   const rulesUrl = buildEnforcementRulesUrl(
     resolveEnforcementBaseUrl(config),
     config.reveniumTeamId,
@@ -67,7 +70,7 @@ export async function getEnforcementCoverage(
   try {
     const response = await fetch(url, {
       method: "GET",
-      headers: enforcementRequestHeaders(options.apiKey ?? config.reveniumApiKey),
+      headers: enforcementRequestHeaders(apiKey),
       signal: controller.signal,
     });
 

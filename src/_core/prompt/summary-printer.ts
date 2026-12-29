@@ -1,6 +1,7 @@
 import { ReveniumPayload, SummaryFormat } from "../types/index.js";
 import { getLogger } from "../config/manager.js";
 import { resolveConfig } from "../config/call-config.js";
+import { isMalformedApiKey } from "../config/validator.js";
 import { DEFAULT_REVENIUM_BASE_URL, SUMMARY_PRINTER_CONFIG } from "../constants.js";
 
 interface CompletionMetrics {
@@ -41,6 +42,7 @@ async function fetchCompletionMetrics(
   const logger = getLogger();
   if (!config) return null;
   if (!config.reveniumTeamId) return null;
+  if (isMalformedApiKey(config.reveniumApiKey)) return null;
 
   const baseUrl = (config.reveniumBaseUrl || DEFAULT_REVENIUM_BASE_URL).replace(/\/+$/, "");
   const url = `${baseUrl}/profitstream/v2/api/sources/metrics/ai/completions`;
@@ -52,7 +54,7 @@ async function fetchCompletionMetrics(
         method: "GET",
         headers: {
           Accept: "application/json",
-          "x-api-key": config.reveniumApiKey,
+          "x-api-key": config.reveniumApiKey.trim(),
         },
       });
 
@@ -115,7 +117,8 @@ function formatJsonSummary(payload: ReveniumPayload, metrics?: CompletionMetrics
   };
 
   if (summary.cost === null) {
-    summary.costStatus = config?.reveniumTeamId ? "pending" : "unavailable";
+    const costExpected = config?.reveniumTeamId && !isMalformedApiKey(config.reveniumApiKey);
+    summary.costStatus = costExpected ? "pending" : "unavailable";
   }
 
   if (payload.traceId) summary.traceId = payload.traceId;
@@ -144,6 +147,8 @@ function formatHumanSummary(payload: ReveniumPayload, metrics?: CompletionMetric
     const config = resolveConfig();
     if (!config?.reveniumTeamId) {
       console.log(`\nCost: Set REVENIUM_TEAM_ID in .env to see pricing`);
+    } else if (isMalformedApiKey(config.reveniumApiKey)) {
+      console.log(`\nCost: unavailable, usage is not being recorded`);
     } else {
       console.log(`\nCost: (pending aggregation)`);
     }

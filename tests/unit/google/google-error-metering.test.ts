@@ -1174,3 +1174,160 @@ describe("Google cost limit directive", () => {
     expect(meteringFetch.mock.calls.filter(([url]) => url.includes(":predict"))).toHaveLength(1);
   });
 });
+
+async function vertexController() {
+  const { VertexAIController } = await import("../../../src/google/vertex/index");
+  return new VertexAIController();
+}
+
+describe("Vertex image records sent to Revenium", () => {
+  const SOURCE_METADATA: GoogleUsageMetadata = { sourceTransactionId: "img-src-1" };
+  const EDIT_REQUEST = {
+    model: "imagen-3.0-capability-001",
+    prompt: "make it blue",
+    referenceImage: "img",
+    outputOptions: { mimeType: "image/jpeg" },
+  };
+
+  it("reports the source image and its transaction for an edit", async () => {
+    Object.assign(process.env, VERTEX_ENV);
+    const meteringFetch = successfulGoogleFetch();
+    global.fetch = meteringFetch;
+
+    await (await vertexController()).editImage(EDIT_REQUEST, SOURCE_METADATA);
+    await waitForMeteringCalls(meteringFetch, 1, IMAGES_URL);
+
+    const payload = readMeteringRequest(meteringFetch, IMAGES_URL);
+    expect(payload.sourceImageProvided).toBe(true);
+    expect(payload.sourceTransactionId).toBe("img-src-1");
+    expect(payload).not.toHaveProperty("format");
+    expect(payload).not.toHaveProperty("revisedPromptProvided");
+  });
+
+  it("reports the source image and its transaction for an edit Google refused", async () => {
+    Object.assign(process.env, VERTEX_ENV);
+    const meteringFetch = createFetchMock((url) =>
+      url.includes(":predict") ? failedResponse(429, "quota exceeded") : undefined,
+    );
+    global.fetch = meteringFetch;
+
+    await expect(
+      (await vertexController()).editImage(EDIT_REQUEST, SOURCE_METADATA),
+    ).rejects.toThrow("quota exceeded");
+    await waitForMeteringCalls(meteringFetch, 1, IMAGES_URL);
+
+    const payload = readMeteringRequest(meteringFetch, IMAGES_URL);
+    expect(payload.stopReason).toBe("ERROR");
+    expect(payload.sourceImageProvided).toBe(true);
+    expect(payload.sourceTransactionId).toBe("img-src-1");
+  });
+
+  async function meterVertexGeneration(...predictions: Record<string, unknown>[]) {
+    Object.assign(process.env, VERTEX_ENV);
+    const meteringFetch = createFetchMock((url) =>
+      url.includes(":predict") ? jsonResponse({ predictions }) : undefined,
+    );
+    global.fetch = meteringFetch;
+
+    await (
+      await vertexController()
+    ).generateImage({
+      model: "imagen-3.0-generate-002",
+      prompt: "a cat",
+      outputOptions: { mimeType: "image/jpeg" },
+    });
+    await waitForMeteringCalls(meteringFetch, 1, IMAGES_URL);
+
+    return readMeteringRequest(meteringFetch, IMAGES_URL);
+  }
+
+  it("reports the prompt Vertex rewrote and no format for a generation", async () => {
+    const payload = await meterVertexGeneration({
+      bytesBase64Encoded: "image",
+      mimeType: "image/jpeg",
+      prompt: "an enhanced cat",
+    });
+
+    expect(payload.sourceImageProvided).toBe(false);
+    expect(payload).toMatchObject({
+      revisedPromptProvided: true,
+      attributes: { revised_prompt_provided: true },
+    });
+    expect(payload).not.toHaveProperty("format");
+  });
+
+  it("reports the rewritten prompt of a later prediction when the first was filtered", async () => {
+    const payload = await meterVertexGeneration(
+      { raiFilteredReason: "filtered" },
+      { bytesBase64Encoded: "image", mimeType: "image/jpeg", prompt: "an enhanced cat" },
+    );
+
+    expect(payload).toMatchObject({
+      revisedPromptProvided: true,
+      attributes: { revised_prompt_provided: true },
+    });
+  });
+
+  it("reports no rewritten prompt when Vertex returns the image without one", async () => {
+    const payload = await meterVertexGeneration({
+      bytesBase64Encoded: "image",
+      mimeType: "image/jpeg",
+    });
+
+    expect(payload).toMatchObject({
+      revisedPromptProvided: false,
+      attributes: { revised_prompt_provided: false },
+    });
+  });
+});
+
+describe("Vertex video records sent to Revenium", () => {
+  const SOURCE_METADATA: GoogleUsageMetadata = { sourceTransactionId: "vid-src-1" };
+
+  it("reports the source transaction of a successful upscale", async () => {
+    Object.assign(process.env, VERTEX_ENV);
+    const meteringFetch = successfulGoogleFetch();
+    global.fetch = meteringFetch;
+
+    await (
+      await vertexController()
+    ).upscaleVideo(
+      { model: "veo-2.0-generate-001", referenceVideo: "video", sourceDurationSeconds: 8 },
+      SOURCE_METADATA,
+    );
+    await waitForMeteringCalls(meteringFetch, 1, VIDEO_URL);
+
+    const payload = readMeteringRequest(meteringFetch, VIDEO_URL);
+    expect(payload.sourceTransactionId).toBe("vid-src-1");
+    expect(payload.operationSubtype).toBe("upscale");
+  }, 20000);
+
+  it("reports the source transaction of an extend whose operation failed", async () => {
+    Object.assign(process.env, VERTEX_ENV);
+    const meteringFetch = createFetchMock((url) => {
+      if (url.includes(":predictLongRunning")) return jsonResponse({ name: "operations/op-1" });
+      if (url.includes("/operations/")) {
+        return jsonResponse({
+          name: "operations/op-1",
+          done: true,
+          error: { code: 3, message: "blocked by safety filters" },
+        });
+      }
+      return undefined;
+    });
+    global.fetch = meteringFetch;
+
+    await expect(
+      (await vertexController()).extendVideo(
+        { model: "veo-2.0-generate-001", prompt: "a cat", referenceVideo: "video" },
+        SOURCE_METADATA,
+      ),
+    ).rejects.toThrow("blocked by safety filters");
+    await waitForMeteringCalls(meteringFetch, 1, VIDEO_URL);
+
+    const payload = readMeteringRequest(meteringFetch, VIDEO_URL);
+    expect(payload.stopReason).toBe("ERROR");
+    expect(payload.operationSubtype).toBe("extend");
+    expect(payload.sourceTransactionId).toBe("vid-src-1");
+  }, 20000);
+});

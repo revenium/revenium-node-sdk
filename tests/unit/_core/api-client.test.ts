@@ -1,8 +1,17 @@
 import {
+  captureFailure,
+  countWarnings,
   createReveniumConfig,
   createPayload,
+  createHeaderCheckingFetch,
   createMockFetch,
   createHungFetch,
+  createRecordingLogger,
+  keyWithInside,
+  leakedKeyParts,
+  MALFORMED_KEY_SHAPES,
+  malformedKeyWith,
+  ONE_NOT_RECORDED_WARNING,
 } from "../../helpers/fixtures";
 import {
   CIRCUIT_BREAKER_CONFIG,
@@ -33,6 +42,75 @@ beforeEach(async () => {
 afterEach(() => {
   resetConfig();
   jest.restoreAllMocks();
+});
+
+describe("sendToRevenium with a malformed key", () => {
+  let entries: unknown[][];
+  let fetchMock: jest.Mock;
+
+  beforeEach(async () => {
+    const { setLogger } = await import("../../../src/_core/config/manager");
+    const { resetMeteringWarnings } = await import("../../../src/_core/metering/metering-context");
+    const recording = createRecordingLogger();
+    entries = recording.entries;
+    setLogger(recording.logger);
+    resetMeteringWarnings();
+    fetchMock = createHeaderCheckingFetch();
+    global.fetch = fetchMock;
+  });
+
+  it.each(MALFORMED_KEY_SHAPES)("sends nothing and warns once for a key with %s", async (shape) => {
+    const failure = await captureFailure(async () => {
+      setConfig(createReveniumConfig({ reveniumApiKey: malformedKeyWith(shape) }));
+      await sendToRevenium(createPayload());
+      await sendToRevenium(createPayload());
+    });
+
+    expect(failure?.name).toBeUndefined();
+    expect(leakedKeyParts(entries)).toEqual([]);
+    expect(countWarnings(entries)).toEqual(ONE_NOT_RECORDED_WARNING);
+    expect(fetchMock.mock.calls.length).toBe(0);
+    expect(getBufferStats().totalBuffered).toBe(0);
+  });
+
+  it("keeps no part of the key in the process-wide warning state", async () => {
+    const failure = await captureFailure(async () => {
+      setConfig(createReveniumConfig({ reveniumApiKey: keyWithInside("\n") }));
+      await sendToRevenium(createPayload());
+    });
+
+    expect(failure?.name).toBeUndefined();
+    const shared = Reflect.get(globalThis, Symbol.for("revenium.middleware.meteringContext"));
+    expect(shared.warnedPairs.size).toBeGreaterThan(0);
+    expect(leakedKeyParts(shared.warnedPairs)).toEqual([]);
+  });
+
+  it("does not record the usage of such a client under the process key", async () => {
+    const { runWithCallConfig } = await import("../../../src/_core/config/call-config");
+    const clientConfig = createReveniumConfig({ reveniumApiKey: keyWithInside("\n") });
+
+    const failure = await captureFailure(async () => {
+      setConfig(createReveniumConfig());
+      await runWithCallConfig(clientConfig, () => sendToRevenium(createPayload()));
+    });
+
+    expect(failure?.name).toBeUndefined();
+    expect(fetchMock.mock.calls.length).toBe(0);
+    expect(countWarnings(entries)).toEqual(ONE_NOT_RECORDED_WARNING);
+  });
+
+  it("sends a working key without the whitespace around it", async () => {
+    const { reveniumApiKey } = createReveniumConfig();
+
+    const failure = await captureFailure(async () => {
+      setConfig(createReveniumConfig({ reveniumApiKey: `\u00a0${reveniumApiKey}\r\n` }));
+      await sendToRevenium(createPayload());
+    });
+
+    expect(failure?.name).toBeUndefined();
+    expect(fetchMock.mock.calls[0][1].headers["x-api-key"] === reveniumApiKey).toBe(true);
+    expect(countWarnings(entries).warnings).toBe(0);
+  });
 });
 
 describe("sendToRevenium", () => {

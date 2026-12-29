@@ -109,4 +109,5 @@ export const PROVIDER_LABELS = {
   AZURE: "Azure",
   AWS: "AWS",
   FOUNDRY: "Foundry",
+  UNKNOWN: "Unknown",
 } as const;

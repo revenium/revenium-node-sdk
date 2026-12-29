@@ -53,8 +53,12 @@ export async function useReveniumConfig(overrides: Partial<ReveniumConfig> = {})
   setConfig(createReveniumConfig({ reveniumBaseUrl: REVENIUM_BASE_URL, ...overrides }));
 }
 
-function messageWithUsage(usage: MessageUsage) {
-  return { ...MESSAGE_RESPONSE, usage: { ...MESSAGE_RESPONSE.usage, ...usage } };
+function messageWithUsage(usage: MessageUsage, stopReason = MESSAGE_RESPONSE.stop_reason) {
+  return {
+    ...MESSAGE_RESPONSE,
+    stop_reason: stopReason,
+    usage: { ...MESSAGE_RESPONSE.usage, ...usage },
+  };
 }
 
 function sseEventsFor(message: typeof MESSAGE_RESPONSE) {
@@ -68,7 +72,7 @@ function sseEventsFor(message: typeof MESSAGE_RESPONSE) {
     { type: "content_block_stop", index: 0 },
     {
       type: "message_delta",
-      delta: { stop_reason: "end_turn", stop_sequence: null },
+      delta: { stop_reason: message.stop_reason, stop_sequence: null },
       usage: { output_tokens: 5 },
     },
     { type: "message_stop" },
@@ -101,12 +105,12 @@ export function sseResponse(): Response {
   return sseResponseFor(MESSAGE_RESPONSE);
 }
 
-export function jsonResponseWithUsage(usage: MessageUsage): () => Response {
-  return () => createJsonResponse(messageWithUsage(usage));
+export function jsonResponseWithUsage(usage: MessageUsage, stopReason?: string): () => Response {
+  return () => createJsonResponse(messageWithUsage(usage, stopReason));
 }
 
-export function sseResponseWithUsage(usage: MessageUsage): () => Response {
-  return () => sseResponseFor(messageWithUsage(usage));
+export function sseResponseWithUsage(usage: MessageUsage, stopReason?: string): () => Response {
+  return () => sseResponseFor(messageWithUsage(usage, stopReason));
 }
 
 export function differingKeys(left: MeteringBody, right: MeteringBody): string[] {

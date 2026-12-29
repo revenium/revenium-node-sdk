@@ -3,7 +3,9 @@ import {
   resolveAgenticJobFields,
   normalizeAgenticJobId,
   mergeCollectedMetadata,
+  resolveImageLineageFields,
   resolveMultiAgentFields,
+  resolveVideoLineageFields,
   withProviderError,
 } from "../../../src/_core/metadata/metadata-builder";
 import { resetConfig, setConfig } from "../../../src/_core/config/manager";
@@ -355,6 +357,55 @@ describe("buildMetadataFields multi-agent fields", () => {
     expect(result).not.toHaveProperty(field);
     expect(result.traceId).toBe("trace-1");
     expect(warn).toHaveBeenCalledWith(expect.stringContaining(field), { field });
+  });
+});
+
+function expectSourceTransactionDropped(
+  resolveLineageFields: (usageMetadata?: UsageMetadata) => Record<string, unknown>,
+  value: unknown,
+): void {
+  const warn = jest.spyOn(console, "warn").mockImplementation(() => undefined);
+
+  expect(resolveLineageFields({ sourceTransactionId: value } as UsageMetadata)).toEqual({});
+  expect(warn).toHaveBeenCalledWith(expect.stringContaining("sourceTransactionId"), {
+    field: "sourceTransactionId",
+  });
+}
+
+describe("resolveImageLineageFields", () => {
+  it("sends a 100-character source transaction whole only through the image lineage fields", () => {
+    const sourceTransactionId = "s".repeat(100);
+
+    expect(resolveImageLineageFields({ sourceTransactionId })).toEqual({ sourceTransactionId });
+    expect(buildMetadataFields({ sourceTransactionId })).not.toHaveProperty("sourceTransactionId");
+  });
+
+  it.each([
+    { description: "empty", value: "" },
+    { description: "longer than 100 characters", value: "s".repeat(101) },
+    { description: "a number", value: 42 },
+  ])("drops a source transaction that is $description with a warning", ({ value }) => {
+    expectSourceTransactionDropped(resolveImageLineageFields, value);
+  });
+});
+
+describe("resolveVideoLineageFields", () => {
+  it("sends a 255-character source transaction whole", () => {
+    const sourceTransactionId = "s".repeat(255);
+
+    expect(resolveVideoLineageFields({ sourceTransactionId })).toEqual({ sourceTransactionId });
+  });
+
+  it.each([
+    { description: "empty", value: "" },
+    { description: "longer than 255 characters", value: "s".repeat(256) },
+    { description: "a number", value: 42 },
+  ])("drops a source transaction that is $description with a warning", ({ value }) => {
+    expectSourceTransactionDropped(resolveVideoLineageFields, value);
+  });
+
+  it("resolves to no fields without usage metadata", () => {
+    expect(resolveVideoLineageFields()).toEqual({});
   });
 });
 

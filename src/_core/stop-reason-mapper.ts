@@ -19,6 +19,8 @@ const STOP_REASON_MAP: Record<string, string> = {
   pause_turn: "END",
   compaction: "END",
   refusal: ERROR_STOP_REASON,
+  schema_enforcement_failed: ERROR_STOP_REASON,
+  server_timeout: "TIMEOUT",
   model_context_window_exceeded: "TOKEN_LIMIT",
 };
 

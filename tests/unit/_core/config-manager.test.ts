@@ -1,4 +1,36 @@
-import { createReveniumConfig } from "../../helpers/fixtures";
+import {
+  createRecordingLogger,
+  createReveniumConfig,
+  keyWithInside,
+  malformedKeyWith,
+  leakedKeyParts,
+  useIsolatedReveniumEnvironment,
+} from "../../helpers/fixtures";
+import { ENV_VARS } from "../../../src/_core/constants";
+import type { ReveniumConfig } from "../../../src/_core/types";
+
+describe("a malformed environment key", () => {
+  useIsolatedReveniumEnvironment();
+
+  beforeEach(() => {
+    jest.resetModules();
+  });
+
+  it("initializeConfig accepts a malformed key and logs no part of it", async () => {
+    const { initializeConfig, setLogger } = await import("../../../src/_core/config/manager");
+    const { logger, entries } = createRecordingLogger();
+    setLogger(logger);
+    process.env[ENV_VARS.REVENIUM_API_KEY] = malformedKeyWith(
+      "a line feed inside and a placeholder word",
+    );
+
+    const initialized = initializeConfig();
+
+    expect(initialized).toBe(true);
+    expect(entries.filter(([level]) => level === "error").length).toBe(0);
+    expect(leakedKeyParts(entries)).toEqual([]);
+  });
+});
 
 describe("config manager singleton", () => {
   beforeEach(() => {
@@ -65,5 +97,35 @@ describe("config manager singleton", () => {
     jest.resetModules();
     const m2 = await loadManager();
     expect(m2.getConfig()).toBeNull();
+  });
+});
+
+describe("a working key with whitespace around it", () => {
+  useIsolatedReveniumEnvironment();
+
+  beforeEach(() => {
+    jest.resetModules();
+  });
+
+  it.each([
+    ["on the client", "", " "],
+    ["on the process", " ", ""],
+  ])("keeps the process team id when the padding is %s", async (_name, onProcess, onClient) => {
+    const { setConfig } = await import("../../../src/_core/config/manager");
+    const { snapshotClientConfig } = await import("../../../src/_core/config/client-config");
+    const workingKey = keyWithInside("");
+    setConfig({
+      reveniumApiKey: `${onProcess}${workingKey}${onProcess}`,
+      reveniumBaseUrl: "https://api.revenium.ai",
+      reveniumTeamId: "Ol3wbl",
+    });
+
+    const client = snapshotClientConfig<ReveniumConfig>({
+      reveniumApiKey: `${onClient}${workingKey}${onClient}`,
+      reveniumBaseUrl: "https://api.revenium.ai",
+    });
+
+    expect(client.reveniumTeamId).toBe("Ol3wbl");
+    expect(client.reveniumApiKey === workingKey).toBe(true);
   });
 });

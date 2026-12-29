@@ -2,7 +2,7 @@ import { DEFAULT_REVENIUM_BASE_URL } from "../constants.js";
 import type { ReveniumConfig } from "../types/index.js";
 import { readReveniumEnvironment } from "./loader.js";
 import { getConfig } from "./manager.js";
-import { validateConfig, type ValidatedConfig } from "./validator.js";
+import { validateConfig, withTrimmedApiKeys, type ValidatedConfig } from "./validator.js";
 
 export function applyDefined<T extends object>(base: T, overrides: Partial<T>): T {
   const merged: T = { ...base };
@@ -29,8 +29,9 @@ function inheritableBy<T extends Partial<ReveniumConfig>>(source: T, apiKey?: st
 }
 
 export function layerOnEnvironment<T extends ReveniumConfig>(config: Partial<T>): Partial<T> {
-  const environment = readReveniumEnvironment() as Partial<T>;
-  return applyDefined(inheritableBy(environment, config.reveniumApiKey), config);
+  const environment = withTrimmedApiKeys(readReveniumEnvironment() as Partial<T>);
+  const overrides = withTrimmedApiKeys(config);
+  return applyDefined(inheritableBy(environment, overrides.reveniumApiKey), overrides);
 }
 
 export function withEnvironmentDefaults<T extends ReveniumConfig>(
@@ -43,7 +44,8 @@ export function withEnvironmentDefaults<T extends ReveniumConfig>(
 
 export function layerOnProcessConfig<T extends Partial<ReveniumConfig>>(config: T): T {
   const processConfig = { ...getConfig() } as T;
-  return applyDefined(inheritableBy(processConfig, config.reveniumApiKey), config);
+  const overrides = withTrimmedApiKeys(config);
+  return applyDefined(inheritableBy(processConfig, overrides.reveniumApiKey), overrides);
 }
 
 export function snapshotClientConfig<T extends ReveniumConfig>(config: T): T {

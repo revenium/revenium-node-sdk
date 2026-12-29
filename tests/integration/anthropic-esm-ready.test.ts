@@ -35,6 +35,25 @@ function installedApp(): string {
   return app;
 }
 
+const REPORT_WHETHER_CLOUD_CLIENT_IS_PATCHED = `
+  const original = separateCopyMessages.create;
+  middleware.configure({
+    reveniumApiKey: "hak_test_esm_ready_0000",
+    reveniumBaseUrl: "http://127.0.0.1:9",
+  });
+  await middleware.anthropicReady();
+  process.stdout.write("RESULT " + (separateCopyMessages.create !== original));
+`;
+
+function runNode(app: string, args: string[]): string {
+  return execFileSync(process.execPath, args, {
+    cwd: app,
+    encoding: "utf-8",
+    env: { PATH: process.env.PATH },
+    timeout: 60_000,
+  });
+}
+
 describe("ES module build, anthropicReady()", () => {
   it("settles once a cloud client on its own SDK copy is patched, which happens after initialization returns", () => {
     const app = installedApp();
@@ -62,6 +81,76 @@ describe("ES module build, anthropicReady()", () => {
       const result = JSON.parse(output.slice(output.indexOf("RESULT ") + "RESULT ".length));
 
       expect(result).toEqual({ patchedOnReturn: false, patchedWhenReady: true });
+    } finally {
+      rmSync(app, { recursive: true, force: true });
+    }
+  });
+
+  it("patches an external cloud client from a webpack ES module bundle", () => {
+    const app = installedApp();
+    writeFileSync(
+      join(app, "entry.mjs"),
+      `
+      import { separateCopyMessages } from "@anthropic-ai/bedrock-sdk";
+      import * as middleware from "@revenium/middleware/anthropic/index.js";
+      ${REPORT_WHETHER_CLOUD_CLIENT_IS_PATCHED}
+    `,
+    );
+    writeFileSync(
+      join(app, "build.cjs"),
+      `
+      const webpack = require(${JSON.stringify(join(ROOT, "node_modules/webpack"))});
+      webpack(
+        {
+          mode: "production",
+          target: "node",
+          context: __dirname,
+          entry: "./entry.mjs",
+          experiments: { outputModule: true },
+          externalsType: "module",
+          externals: { "@anthropic-ai/bedrock-sdk": "@anthropic-ai/bedrock-sdk" },
+          output: {
+            path: __dirname,
+            filename: "bundle.mjs",
+            module: true,
+            library: { type: "module" },
+          },
+        },
+        (error, stats) => {
+          if (error || stats.hasErrors()) {
+            console.error(error || stats.toString());
+            process.exit(1);
+          }
+        },
+      );
+    `,
+    );
+
+    try {
+      runNode(app, ["build.cjs"]);
+
+      expect(runNode(app, ["bundle.mjs"])).toContain("RESULT true");
+    } finally {
+      rmSync(app, { recursive: true, force: true });
+    }
+  });
+
+  it("patches a cloud client when the bundler's require cannot load it", () => {
+    const app = installedApp();
+    writeFileSync(
+      join(app, "entry.mjs"),
+      `
+      globalThis.require = (name) => {
+        throw new Error('Dynamic require of "' + name + '" is not supported');
+      };
+      const { separateCopyMessages } = await import("@anthropic-ai/bedrock-sdk");
+      const middleware = await import("@revenium/middleware/anthropic/index.js");
+      ${REPORT_WHETHER_CLOUD_CLIENT_IS_PATCHED}
+    `,
+    );
+
+    try {
+      expect(runNode(app, ["entry.mjs"])).toContain("RESULT true");
     } finally {
       rmSync(app, { recursive: true, force: true });
     }

@@ -1,6 +1,6 @@
 import { getLogger } from "../_core/config/manager.js";
 import { shouldCapturePrompts, getMaxPromptSize } from "../_core/prompt/extraction.js";
-import { extractUsageTokens, mergeReportedUsage, resolveMeteredModel } from "./usage.js";
+import { extractUsageTokens, mergeReportedUsage } from "./usage.js";
 import type {
   RequestContext,
   LiteLLMChatCompletionRequest,
@@ -60,6 +60,7 @@ export class StreamingResponseParser {
   private responseModel?: string;
   private systemFingerprint?: string;
   private actualServiceTier?: string;
+  private servedDeployment?: string;
 
   constructor(
     requestId: string,
@@ -68,6 +69,7 @@ export class StreamingResponseParser {
     requestDuration: number,
     responseFormat?: any,
     requestBody?: LiteLLMChatCompletionRequest,
+    servedDeployment?: string,
   ) {
     this.requestId = requestId;
     this.model = model;
@@ -76,6 +78,7 @@ export class StreamingResponseParser {
     this.startTime = Date.now();
     this.responseFormat = responseFormat;
     this.requestBody = requestBody;
+    this.servedDeployment = servedDeployment;
     this.capturePrompts = shouldCapturePrompts(requestContext.metadata);
     this.maxPromptSize = getMaxPromptSize();
   }
@@ -195,7 +198,9 @@ export class StreamingResponseParser {
   private trackStreamUsage(): void {
     const usage = extractUsageTokens(
       this.reportedUsage,
-      resolveMeteredModel(this.model, this.responseModel),
+      this.model,
+      this.responseModel,
+      this.servedDeployment,
     );
 
     const timeToFirstToken = this.firstTokenTime

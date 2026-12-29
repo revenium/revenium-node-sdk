@@ -1,6 +1,8 @@
 import { stripReveniumServicePrefix } from "../base-url.js";
 import { resolveConfig } from "../config/call-config.js";
 import { getConfig, getLogger } from "../config/manager.js";
+import { isMalformedApiKey } from "../config/validator.js";
+import { sendableApiKeyOrWarn } from "../metering/metering-context.js";
 import {
   DEFAULT_REVENIUM_BASE_URL,
   DEFAULT_CONFIG,
@@ -15,7 +17,11 @@ import {
   forgetEnforcementCircuitBreaker,
   resetEnforcementCircuitBreakers,
 } from "../resilience/circuit-breaker.js";
-import { EnforcementRequestRejectedError, getErrorMessage } from "../resilience/error-handler.js";
+import {
+  EnforcementRequestRejectedError,
+  getErrorMessage,
+  RequestProcessingError,
+} from "../resilience/error-handler.js";
 import { isRequestRejection, parseRetryAfter } from "../resilience/retry.js";
 import type { ReveniumConfig } from "../types/index.js";
 import {
@@ -51,6 +57,18 @@ interface ScopePoller {
   latestLoad: Promise<void>;
   lastUsedAt: number;
   reportedUnevaluableFilters: ReadonlySet<string>;
+  reportedUnreadableRules: ReadonlySet<string>;
+}
+
+interface UnreadableRule {
+  ruleId?: number | string;
+  name?: string;
+  action?: string;
+  periodType?: string;
+}
+
+interface ParsedEnforcementRules extends EnforcementSnapshot {
+  unreadableRules: UnreadableRule[];
 }
 
 const pollers = new Map<string, ScopePoller>();
@@ -73,7 +91,7 @@ export function resolveEnforcementBaseUrl(config: ReveniumConfig): string {
 }
 
 export function ruleScopeOf(config: ReveniumConfig | null): RuleScope | null {
-  if (!config?.reveniumTeamId) return null;
+  if (!config?.reveniumTeamId || isMalformedApiKey(config.reveniumApiKey)) return null;
 
   const rulesUrl = buildEnforcementRulesUrl(
     resolveEnforcementBaseUrl(config),
@@ -89,7 +107,7 @@ export function ruleScopeOf(config: ReveniumConfig | null): RuleScope | null {
 export function enforcementRequestHeaders(apiKey: string): Record<string, string> {
   return {
     Accept: "application/json",
-    "x-api-key": apiKey,
+    "x-api-key": apiKey.trim(),
   };
 }
 
@@ -196,6 +214,35 @@ function reportUnevaluableFilters(
   return reported;
 }
 
+function reportUnreadableRules(
+  rules: readonly UnreadableRule[],
+  previouslyReported: ReadonlySet<string>,
+): ReadonlySet<string> {
+  const reported = new Set<string>();
+  for (const rule of rules) {
+    const key = JSON.stringify([rule.ruleId ?? rule.name, rule.action, rule.periodType]);
+    const alreadyReported = previouslyReported.has(key) || reported.has(key);
+    reported.add(key);
+    if (alreadyReported) continue;
+
+    getLogger().warn(
+      "Cost control skipped: this SDK version cannot read it, so it is not checked before calls. Check for a newer @revenium/middleware version",
+      { ...rule },
+    );
+  }
+  return reported;
+}
+
+function describeUnreadableRule(source: Record<string, unknown>): UnreadableRule {
+  const { ruleId, name, action, periodType } = source;
+  return {
+    ruleId: typeof ruleId === "string" || typeof ruleId === "number" ? ruleId : undefined,
+    name: typeof name === "string" ? name : undefined,
+    action: typeof action === "string" ? action : undefined,
+    periodType: typeof periodType === "string" ? periodType : undefined,
+  };
+}
+
 function parseNormalizedNumberMap(
   source: Record<string, unknown>,
   name: string,
@@ -213,22 +260,21 @@ function parseNormalizedNumberMap(
   return map;
 }
 
-export function parseEnforcementRulesResponse(data: unknown): EnforcementSnapshot {
+export function parseEnforcementRulesResponse(data: unknown): ParsedEnforcementRules {
   // Server shape is `{ rules: [...] }`; accept a bare array too for forward compatibility.
   const envelope: Record<string, unknown> =
     !Array.isArray(data) && data && typeof data === "object"
       ? (data as Record<string, unknown>)
       : {};
-  const raw: unknown[] = Array.isArray(data)
-    ? data
-    : Array.isArray(envelope.rules)
-      ? envelope.rules
-      : [];
+  const raw: unknown = Array.isArray(data) ? data : envelope.rules;
+  if (!Array.isArray(raw)) {
+    throw new RequestProcessingError("Enforcement rules response holds no list of rules");
+  }
 
   const parsed: EnforcementRule[] = [];
+  const unreadableRules: UnreadableRule[] = [];
   for (const item of raw) {
-    if (!item || typeof item !== "object") continue;
-    const s = item as Record<string, unknown>;
+    const s = (item && typeof item === "object" ? item : {}) as Record<string, unknown>;
 
     const ruleId = s.ruleId;
     const threshold = toNumber(s.threshold);
@@ -247,6 +293,7 @@ export function parseEnforcementRulesResponse(data: unknown): EnforcementSnapsho
       !PERIODS.has(periodType) ||
       typeof breached !== "boolean"
     ) {
+      unreadableRules.push(describeUnreadableRule(s));
       continue;
     }
 
@@ -270,6 +317,7 @@ export function parseEnforcementRulesResponse(data: unknown): EnforcementSnapsho
 
   return {
     rules: parsed,
+    unreadableRules,
     departmentBlocks: parseNormalizedNumberMap(
       envelope,
       "departmentBudgetBlocks",
@@ -293,7 +341,8 @@ function warnMissingTeamIdOnce(): void {
 
 function scopeToPoll(config: ReveniumConfig): RuleScope | null {
   const scope = ruleScopeOf(config);
-  if (!scope) warnMissingTeamIdOnce();
+  if (!config.reveniumTeamId) warnMissingTeamIdOnce();
+  sendableApiKeyOrWarn(config.reveniumApiKey);
   return scope;
 }
 
@@ -349,6 +398,7 @@ function registerScope(scope: RuleScope): ScopePoller {
     latestLoad: Promise.resolve(),
     lastUsedAt: performance.now(),
     reportedUnevaluableFilters: new Set(),
+    reportedUnreadableRules: new Set(),
   };
   pollers.set(scope.key, poller);
   poller.initialLoad = loadThenSchedule(poller);
@@ -527,6 +577,7 @@ async function fetchRules(poller: ScopePoller): Promise<void> {
 
       if (response.status === 204) {
         applySnapshot(poller, emptyEnforcementSnapshot(), fetchStartedAt);
+        poller.reportedUnreadableRules = new Set();
         logger.debug("Enforcement rules: no rules configured (204)");
         return;
       }
@@ -549,6 +600,10 @@ async function fetchRules(poller: ScopePoller): Promise<void> {
       poller.reportedUnevaluableFilters = reportUnevaluableFilters(
         snapshot.rules,
         poller.reportedUnevaluableFilters,
+      );
+      poller.reportedUnreadableRules = reportUnreadableRules(
+        snapshot.unreadableRules,
+        poller.reportedUnreadableRules,
       );
       applySnapshot(poller, snapshot, fetchStartedAt);
       logger.debug("Enforcement rules updated", { ruleCount: snapshot.rules.length });

@@ -85,20 +85,13 @@ function buildToolEventPayload({
 
 function dispatchToolEvent(payload: ToolEventPayload): void {
   const logger = getLogger();
-  sendToolEvent(payload)
-    .then(() => {
-      logger.debug("Tool event sent successfully", {
-        transactionId: payload.transactionId,
-        toolId: payload.toolId,
-      });
-    })
-    .catch((error) => {
-      logger.warn("Failed to send tool event", {
-        transactionId: payload.transactionId,
-        toolId: payload.toolId,
-        error: error instanceof Error ? error.message : String(error),
-      });
+  sendToolEvent(payload).catch((error) => {
+    logger.warn("Failed to send tool event", {
+      transactionId: payload.transactionId,
+      toolId: payload.toolId,
+      error: error instanceof Error ? error.message : String(error),
     });
+  });
 }
 
 export function meterTool<T>(

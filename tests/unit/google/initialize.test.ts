@@ -417,6 +417,38 @@ describe("Google middleware setup", () => {
     expectEmbeddingInputCounted(meteringFetch, "hi");
   });
 
+  it.each([
+    [
+      "Google AI Studio",
+      GENAI_ENV,
+      async () => new (await import("../../../src/google/genai/index")).GoogleGenAIController(),
+    ],
+    [
+      "Vertex AI",
+      VERTEX_ENV,
+      async () => new (await import("../../../src/google/vertex/index")).VertexAIController(),
+    ],
+  ])(
+    "carries the caller's subscriber on a %s embedding from the documented setup",
+    async (_platform, env, createController) => {
+      Object.assign(process.env, env);
+
+      const meteringFetch = createFetchMock();
+      global.fetch = meteringFetch;
+
+      const controller = await createController();
+      await controller.createEmbedding("hi", "text-embedding-004", {
+        subscriber: { id: "sub-embed" },
+      });
+
+      await waitForMeteringCalls(meteringFetch, 1);
+      expect(readMeteringRequest(meteringFetch).payload).toMatchObject({
+        operationType: "EMBED",
+        subscriber: { id: "sub-embed" },
+      });
+    },
+  );
+
   it("meters a Vertex AI embedding as unknown when the token count is unsupported", async () => {
     Object.assign(process.env, VERTEX_ENV);
     countTokensReply = () =>

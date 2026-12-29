@@ -27,11 +27,13 @@ const SSE_EVENTS = [
   { type: "message_stop" },
 ];
 
-const MAX_TOKENS_SSE_EVENTS = SSE_EVENTS.map((event) =>
-  event.type === "message_delta"
-    ? { ...event, delta: { stop_reason: "max_tokens", stop_sequence: null } }
-    : event,
-);
+function sseEventsStoppingWith(stopReason: string): Record<string, unknown>[] {
+  return SSE_EVENTS.map((event) =>
+    event.type === "message_delta"
+      ? { ...event, delta: { stop_reason: stopReason, stop_sequence: null } }
+      : event,
+  );
+}
 
 const TRUNCATED_SSE_EVENTS = SSE_EVENTS.slice(0, 3);
 
@@ -220,17 +222,26 @@ describe("messages.create abandoned mid-stream", () => {
     expect(bodies).toHaveLength(1);
   });
 
-  it("keeps the provider stop reason when it arrived before abandonment", async () => {
-    const bodies = installRoutingFetch(sseResponseFrom(MAX_TOKENS_SSE_EVENTS));
+  it.each([
+    ["max_tokens", "TOKEN_LIMIT"],
+    ["schema_enforcement_failed", "ERROR"],
+    ["server_timeout", "TIMEOUT"],
+  ])(
+    "keeps the provider stop reason '%s' as '%s' when it arrived before abandonment",
+    async (providerStopReason, stopReason) => {
+      const bodies = installRoutingFetch(
+        sseResponseFrom(sseEventsStoppingWith(providerStopReason)),
+      );
 
-    for await (const chunk of await startStreamingCreate()) {
-      if (chunk.type === "message_delta") break;
-    }
+      for await (const chunk of await startStreamingCreate()) {
+        if (chunk.type === "message_delta") break;
+      }
 
-    expect(await waitForMetering(bodies)).toMatchObject({ stopReason: "TOKEN_LIMIT" });
-    await settle();
-    expect(bodies).toHaveLength(1);
-  });
+      expect(await waitForMetering(bodies)).toMatchObject({ stopReason });
+      await settle();
+      expect(bodies).toHaveLength(1);
+    },
+  );
 
   it("meters once as END when drained to completion", async () => {
     const bodies = installRoutingFetch(sseResponse);

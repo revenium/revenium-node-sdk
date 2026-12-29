@@ -174,6 +174,93 @@ describe("ResponsesInterface cache token metering", () => {
     expect(jest.mocked(sendToRevenium).mock.calls[0][0].cacheCreation12hTokenCount).toBeUndefined();
   });
 
+  function usageWithShare(cacheWriteTokens: number, share: unknown) {
+    return {
+      input_tokens: 2000,
+      output_tokens: 10,
+      total_tokens: 2010,
+      input_tokens_details: {
+        cached_tokens: 0,
+        cache_write_tokens: cacheWriteTokens,
+        cache_write_tokens_details: { ttl_12h_tokens: share },
+      },
+    };
+  }
+
+  async function meterPlain(usage: object): Promise<void> {
+    const create = jest
+      .fn()
+      .mockResolvedValue({ id: "resp-share", model: "gpt-5", status: "completed", usage });
+
+    await responsesFor(create).create({ model: "gpt-5", input: "hello" });
+    await flushPromises();
+  }
+
+  async function meterStreamed(usage: object): Promise<void> {
+    async function* stream() {
+      yield {
+        type: "response.completed",
+        response: { id: "resp-share", model: "gpt-5", status: "completed", usage },
+      };
+    }
+    const create = jest.fn().mockResolvedValue(stream());
+
+    const responseStream = await responsesFor(create).createStreaming({
+      model: "gpt-5",
+      input: "hello",
+    });
+    await drain(responseStream as AsyncIterable<unknown>);
+    await flushPromises();
+  }
+
+  function sentCounts() {
+    expect(sendToRevenium).toHaveBeenCalledTimes(1);
+    const payload = JSON.parse(JSON.stringify(jest.mocked(sendToRevenium).mock.calls[0][0]));
+    return Object.fromEntries(
+      Object.entries(payload).filter(([key]) => key.endsWith("TokenCount")),
+    );
+  }
+
+  describe.each([
+    ["non-streaming", meterPlain],
+    ["streamed", meterStreamed],
+  ])("12-hour share of a %s response", (_label, meter) => {
+    const written1500 = {
+      inputTokenCount: 500,
+      outputTokenCount: 10,
+      cacheCreationTokenCount: 1500,
+      cacheReadTokenCount: 0,
+      totalTokenCount: 2010,
+    };
+
+    it.each([[1000], [0], [1500]])("is reported when it is %p", async (share) => {
+      await meter(usageWithShare(1500, share));
+
+      expect(sentCounts()).toEqual({ ...written1500, cacheCreation12hTokenCount: share });
+    });
+
+    it.each([[1600], [-1], [1000.5], ["1000"], [null]])(
+      "is left out when it is %p",
+      async (share) => {
+        await meter(usageWithShare(1500, share));
+
+        expect(sentCounts()).toEqual(written1500);
+      },
+    );
+
+    it("is left out when nothing was written", async () => {
+      await meter(usageWithShare(0, 0));
+
+      expect(sentCounts()).toEqual({
+        inputTokenCount: 2000,
+        outputTokenCount: 10,
+        cacheCreationTokenCount: 0,
+        cacheReadTokenCount: 0,
+        totalTokenCount: 2010,
+      });
+    });
+  });
+
   it("keeps the input and warns once when the cache write exceeds the input", async () => {
     const warn = jest.fn();
     setLogger({ ...defaultLogger, warn });

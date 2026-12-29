@@ -28,6 +28,21 @@ describe("StreamingWrapper metering", () => {
     usage: { prompt_tokens: 15, completion_tokens: 5, total_tokens: 20 },
   };
   const meteredUsage = { inputTokenCount: 15, outputTokenCount: 5, totalTokenCount: 20 };
+  const cacheWriteUsageChunk = {
+    choices: [],
+    usage: {
+      prompt_tokens: 10000,
+      completion_tokens: 50,
+      total_tokens: 10050,
+      prompt_tokens_details: { cached_tokens: 4000, cache_write_tokens: 3000 },
+    },
+  };
+  const cacheWriteMeteredUsage = {
+    inputTokenCount: 7000,
+    cacheCreationTokenCount: 3000,
+    cacheReadTokenCount: 4000,
+    totalTokenCount: 10050,
+  };
 
   function contentChunk(): Record<string, unknown> {
     return { choices: [{ index: 0, delta: { content: "hi" }, finish_reason: null }] };
@@ -113,6 +128,15 @@ describe("StreamingWrapper metering", () => {
   afterEach(() => {
     resetConfig();
     jest.restoreAllMocks();
+  });
+
+  it("meters a streamed chat with the input less the cache write", async () => {
+    await meterStream([contentChunk(), finishChunk("stop"), cacheWriteUsageChunk]);
+
+    expect(sendToRevenium).toHaveBeenCalledWith(
+      expect.objectContaining(cacheWriteMeteredUsage),
+      expect.anything(),
+    );
   });
 
   it("meters a streamed chat cut off at the token limit as TOKEN_LIMIT", async () => {
@@ -711,6 +735,17 @@ describe("StreamingWrapper metering", () => {
       );
     });
 
+    it("meters the input less the cache write and the write as cache creation", async () => {
+      await drain(
+        await streamedCreate(streamOf([contentChunk(), finishChunk("stop"), cacheWriteUsageChunk])),
+      );
+
+      expect(sendToRevenium).toHaveBeenCalledWith(
+        expect.objectContaining({ ...cacheWriteMeteredUsage, isStreamed: true }),
+        expect.anything(),
+      );
+    });
+
     it("delivers the chunks the raw client would deliver", async () => {
       const withoutUsage = await drain(await streamedCreate(streamOf(providerChunks())));
       const withUsage = await drain(
@@ -863,6 +898,109 @@ describe("StreamingWrapper metering", () => {
         expect.objectContaining({ provider: "Azure", totalTokenCount: 20, isStreamed: true }),
         expect.anything(),
       );
+    });
+  });
+
+  describe("12-hour share of a cache write that LiteLLM reports", () => {
+    const written1500 = {
+      inputTokenCount: 500,
+      outputTokenCount: 10,
+      cacheCreationTokenCount: 1500,
+      cacheReadTokenCount: 0,
+      totalTokenCount: 2010,
+    };
+
+    const bridgedDetails = (share: unknown, thirtyMinute = 500) => ({
+      cache_creation_token_details: {
+        ephemeral_30m_input_tokens: thirtyMinute,
+        ephemeral_12h_input_tokens: share,
+      },
+    });
+
+    function bridgedUsage(extraDetails: object = {}, cacheWriteTokens = 1500) {
+      return {
+        prompt_tokens: 2000,
+        completion_tokens: 10,
+        total_tokens: 2010,
+        prompt_tokens_details: {
+          cached_tokens: 0,
+          cache_write_tokens: cacheWriteTokens,
+          ...extraDetails,
+        },
+      };
+    }
+
+    function sentRecord(): Record<string, unknown> {
+      expect(sendToRevenium).toHaveBeenCalledTimes(1);
+      return JSON.parse(JSON.stringify(jest.mocked(sendToRevenium).mock.calls[0][0]));
+    }
+
+    function sentCounts() {
+      return Object.fromEntries(
+        Object.entries(sentRecord()).filter(([key]) => key.endsWith("TokenCount")),
+      );
+    }
+
+    const meterBridged = (usage: object): Promise<void> =>
+      meterStream([
+        { id: "chatcmpl-bridged-001", ...contentChunk() },
+        { id: "chatcmpl-bridged-001", ...finishChunk("stop") },
+        { id: "chatcmpl-bridged-001", choices: [], usage },
+      ]);
+
+    it.each([
+      [1000, 500],
+      [0, 1500],
+      [1500, 0],
+    ])("is reported when it is %p", async (share, thirtyMinute) => {
+      await meterBridged(bridgedUsage(bridgedDetails(share, thirtyMinute)));
+
+      expect(sentCounts()).toEqual({ ...written1500, cacheCreation12hTokenCount: share });
+    });
+
+    it.each([
+      ["1501", bridgedDetails(1501)],
+      ["-1", bridgedDetails(-1)],
+      ["1000.5", bridgedDetails(1000.5)],
+      ['the string "1000"', bridgedDetails("1000")],
+      ["null", bridgedDetails(null)],
+      [
+        "missing from the split",
+        { cache_creation_token_details: { ephemeral_30m_input_tokens: 500 } },
+      ],
+      ["in an empty split", { cache_creation_token_details: {} }],
+      ["in no split", {}],
+      [
+        "named as the Responses API names it",
+        { cache_write_tokens_details: { ttl_30m_tokens: 500, ttl_12h_tokens: 1000 } },
+      ],
+    ])("is left out when it is %s", async (_name, extraDetails) => {
+      await meterBridged(bridgedUsage(extraDetails));
+
+      expect(sentCounts()).toEqual(written1500);
+    });
+
+    it.each([[0], [1000]])("is left out when nothing was written and it is %p", async (share) => {
+      await meterBridged(bridgedUsage(bridgedDetails(share, 0), 0));
+
+      expect(sentCounts()).toEqual({
+        inputTokenCount: 2000,
+        outputTokenCount: 10,
+        cacheCreationTokenCount: 0,
+        cacheReadTokenCount: 0,
+        totalTokenCount: 2010,
+      });
+    });
+
+    it("changes only the 12-hour count of the record", async () => {
+      jest.spyOn(Date, "now").mockReturnValue(Date.UTC(2026, 0, 1));
+
+      await meterBridged(bridgedUsage());
+      const withoutSplit = sentRecord();
+      jest.mocked(sendToRevenium).mockClear();
+      await meterBridged(bridgedUsage(bridgedDetails(1000)));
+
+      expect(sentRecord()).toEqual({ ...withoutSplit, cacheCreation12hTokenCount: 1000 });
     });
   });
 });

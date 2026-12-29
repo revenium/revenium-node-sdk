@@ -1,4 +1,15 @@
-import { createReveniumConfig, createMockFetch } from "../../helpers/fixtures";
+import {
+  countWarnings,
+  createReveniumConfig,
+  createMockFetch,
+  createHeaderCheckingFetch,
+  createRecordingLogger,
+  keyWithInside,
+  leakedKeyParts,
+  ONE_NOT_RECORDED_WARNING,
+  useIsolatedReveniumEnvironment,
+} from "../../helpers/fixtures";
+import { ENV_VARS } from "../../../src/_core/constants";
 
 let meterTool: typeof import("../../../src/_core/tool-metering/tool-tracker").meterTool;
 let reportToolCall: typeof import("../../../src/_core/tool-metering/tool-tracker").reportToolCall;
@@ -302,5 +313,36 @@ describe("reportToolCall", () => {
     );
 
     expect((await readDispatchedBody(mockFetch)).agenticJobId).toBe("job-from-report");
+  });
+});
+
+describe("meterTool with a malformed key", () => {
+  useIsolatedReveniumEnvironment();
+
+  afterEach(() => {
+    jest.useRealTimers();
+  });
+
+  it("returns the tool results, sends nothing and warns once without any part of the key", async () => {
+    const { setLogger } = await import("../../../src/_core/config/manager");
+    const buffer = await import("../../../src/_core/metering/buffer");
+    const { logger, entries } = createRecordingLogger();
+    resetConfig();
+    setLogger(logger);
+    process.env[ENV_VARS.REVENIUM_API_KEY] = keyWithInside("\n");
+    const fetchMock = createHeaderCheckingFetch();
+    global.fetch = fetchMock;
+    jest.useFakeTimers();
+
+    const results = [await meterTool("my-tool", () => 42), await meterTool("my-tool", () => 43)];
+    await jest.advanceTimersByTimeAsync(60_000);
+
+    expect(results).toEqual([42, 43]);
+    expect(leakedKeyParts(entries)).toEqual([]);
+    expect(entries.map(([, message]) => message)).not.toContain("Tool event sent successfully");
+    expect(countWarnings(entries)).toEqual(ONE_NOT_RECORDED_WARNING);
+    expect(fetchMock.mock.calls.length).toBe(0);
+    expect(buffer.getBufferStats().totalBuffered).toBe(0);
+    buffer.resetMeteringBuffer();
   });
 });

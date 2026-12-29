@@ -327,7 +327,7 @@ describe("StreamingResponseParser job attribution", () => {
   let runWithJobContext: typeof import("../../../src/_core/jobs/job-context").runWithJobContext;
   let mockFetch: jest.Mock;
   const originalFetch = global.fetch;
-  const meteringSends: Promise<void>[] = [];
+  const meteringSends: Promise<unknown>[] = [];
 
   beforeEach(async () => {
     jest.resetModules();

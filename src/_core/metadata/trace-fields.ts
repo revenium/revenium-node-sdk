@@ -1,5 +1,6 @@
 import { getLogger } from "../config/manager.js";
 import { ENV_VARS } from "../constants.js";
+import { getErrorMessage } from "../resilience/error-handler.js";
 
 const TICKET_ID_MAX_LENGTH = 256;
 const REGION_ENV_KEYS = [
@@ -10,6 +11,12 @@ const REGION_ENV_KEYS = [
   "GCP_REGION",
   "GOOGLE_CLOUD_REGION",
 ] as const;
+const INSTANCE_METADATA_URL = "http://169.254.169.254/latest";
+const INSTANCE_REGION_URL = `${INSTANCE_METADATA_URL}/meta-data/placement/region`;
+const INSTANCE_TOKEN_URL = `${INSTANCE_METADATA_URL}/api/token`;
+const INSTANCE_TOKEN_TTL_SECONDS = "60";
+const HTTP_UNAUTHORIZED = 401;
+const REGION_PATTERN = /^[a-z0-9-]{1,63}$/i;
 
 let cachedRegion: string | null = null;
 let regionCached = false;
@@ -32,6 +39,30 @@ export function getEnvironment(): string | null {
   return env ? env.trim() : null;
 }
 
+async function fetchInstanceRegionWithToken(signal: AbortSignal): Promise<Response> {
+  const tokenResponse = await fetch(INSTANCE_TOKEN_URL, {
+    method: "PUT",
+    headers: { "X-aws-ec2-metadata-token-ttl-seconds": INSTANCE_TOKEN_TTL_SECONDS },
+    signal,
+  });
+  if (!tokenResponse.ok) return tokenResponse;
+
+  const token = (await tokenResponse.text()).trim();
+  return fetch(INSTANCE_REGION_URL, { headers: { "X-aws-ec2-metadata-token": token }, signal });
+}
+
+async function readInstanceRegion(signal: AbortSignal): Promise<string | null> {
+  const tokenlessResponse = await fetch(INSTANCE_REGION_URL, { signal });
+  const response =
+    tokenlessResponse.status === HTTP_UNAUTHORIZED
+      ? await fetchInstanceRegionWithToken(signal)
+      : tokenlessResponse;
+  if (!response.ok) return null;
+
+  const region = (await response.text()).trim();
+  return REGION_PATTERN.test(region) ? region : null;
+}
+
 export async function getRegion(): Promise<string | null> {
   if (regionCached) {
     return cachedRegion;
@@ -45,21 +76,21 @@ export async function getRegion(): Promise<string | null> {
     return cachedRegion;
   }
 
+  const controller = new AbortController();
+  const timeoutId = setTimeout(() => controller.abort(), 1000);
   try {
-    const controller = new AbortController();
-    const timeoutId = setTimeout(() => controller.abort(), 1000);
-    const response = await fetch("http://169.254.169.254/latest/meta-data/placement/region", {
-      signal: controller.signal,
+    cachedRegion = await readInstanceRegion(controller.signal);
+  } catch (error) {
+    getLogger().debug("Region lookup from the instance metadata service failed", {
+      error: getErrorMessage(error),
     });
-    clearTimeout(timeoutId);
-    cachedRegion = (await response.text()).trim();
-    regionCached = true;
-    return cachedRegion;
-  } catch {
     cachedRegion = null;
-    regionCached = true;
-    return null;
+  } finally {
+    clearTimeout(timeoutId);
+    controller.abort();
   }
+  regionCached = true;
+  return cachedRegion;
 }
 
 export function getCredentialAlias(): string | null {

@@ -1,5 +1,11 @@
+import { AsyncLocalStorage } from "async_hooks";
 import { Chats, Models } from "@google/genai";
-import type { CreateChatParameters, GenerateContentParameters } from "@google/genai";
+import type {
+  CreateChatParameters,
+  EmbedContentParameters,
+  EmbedContentResponse,
+  GenerateContentParameters,
+} from "@google/genai";
 import { getLogger } from "../_core/config/manager.js";
 import { GoogleUsageMetadata } from "./types.js";
 import {
@@ -19,6 +25,8 @@ type RequestMeter<P, R> = (
 ) => Promise<R>;
 
 const PATCHED_MARKER = Symbol.for("revenium.middleware.googleGenAIPatched");
+
+const callerEmbedUsageMetadata = new AsyncLocalStorage<GoogleUsageMetadata | undefined>();
 
 function patchMember<M>(
   prototype: SdkPrototype,
@@ -59,6 +67,43 @@ function keepUsageMetadata(original: SdkMethod<GenerateContentParameters, Promis
   };
 }
 
+function carryEmbedUsageMetadata(
+  embed: SdkMethod<EmbedContentParameters, Promise<EmbedContentResponse>>,
+) {
+  return function (this: unknown, params: EmbedContentParameters) {
+    return callerEmbedUsageMetadata.run(params.usageMetadata, () => embed.call(this, params));
+  };
+}
+
+function meterCallerEmbedContent(
+  models: MeteredModels,
+  original: ForwardRequest<EmbedContentParameters, EmbedContentResponse>,
+  params: EmbedContentParameters,
+): Promise<EmbedContentResponse> {
+  const usageMetadata = params.usageMetadata ?? callerEmbedUsageMetadata.getStore();
+  return callerEmbedUsageMetadata.exit(() =>
+    meterEmbedContent(models, original, { ...params, usageMetadata }),
+  );
+}
+
+function wrapConstructorAssignedMember<M>(
+  prototype: SdkPrototype,
+  name: string,
+  wrap: (member: M) => unknown,
+): void {
+  Object.defineProperty(prototype, name, {
+    configurable: true,
+    set(this: object, member: M) {
+      Object.defineProperty(this, name, {
+        value: wrap(member),
+        writable: true,
+        configurable: true,
+        enumerable: true,
+      });
+    },
+  });
+}
+
 function withChatUsageMetadata(models: Models, usageMetadata?: GoogleUsageMetadata): Models {
   return Object.create(models, {
     generateContent: {
@@ -83,10 +128,17 @@ function attachChatUsageMetadata(
   };
 }
 
-function embedMethodName(prototype: SdkPrototype): string {
-  return typeof prototype.embedContentInternal === "function"
-    ? "embedContentInternal"
-    : "embedContent";
+function patchEmbedContent(prototype: SdkPrototype): boolean {
+  if (typeof prototype.embedContentInternal !== "function") {
+    return patchRequest(prototype, "embedContent", meterEmbedContent);
+  }
+
+  if (typeof prototype.embedContent === "function") {
+    patchMember(prototype, "embedContent", carryEmbedUsageMetadata);
+  } else {
+    wrapConstructorAssignedMember(prototype, "embedContent", carryEmbedUsageMetadata);
+  }
+  return patchRequest(prototype, "embedContentInternal", meterCallerEmbedContent);
 }
 
 export function isGoogleGenAIPatched(client?: { models: object }): boolean {
@@ -101,7 +153,7 @@ export function patchGoogleGenAI(): void {
   const requestsPatched = [
     patchRequest(modelsPrototype, "generateContentInternal", meterGenerateContent),
     patchRequest(modelsPrototype, "generateContentStreamInternal", meterGenerateContentStream),
-    patchRequest(modelsPrototype, embedMethodName(modelsPrototype), meterEmbedContent),
+    patchEmbedContent(modelsPrototype),
   ].every(Boolean);
   patchMember(modelsPrototype, "processParamsMaybeAddMcpUsage", keepUsageMetadata);
   patchMember(Chats.prototype as unknown as SdkPrototype, "create", attachChatUsageMetadata);

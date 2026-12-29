@@ -59,6 +59,21 @@ async function meterEmbedding(
   });
 }
 
+async function meterResponse(response: unknown): Promise<void> {
+  await trackGoogleUsageAsync({
+    transactionId: "txn-006",
+    model: "gemini-2.5-pro",
+    startTime: new Date(1000),
+    endTime: new Date(3000),
+    response,
+    operationType: "CHAT",
+    isStreaming: false,
+    modelSource: "GOOGLE",
+  });
+}
+
+const FUNCTION_CALL_PARTS = [{ functionCall: { name: "getWeather", args: {} } }];
+
 describe("trackGoogleUsageAsync token metering", () => {
   beforeEach(async () => {
     jest.resetModules();
@@ -501,5 +516,55 @@ describe("trackGoogleUsageAsync token metering", () => {
     await meterEmbedding({}, () => resolveInputTokens());
 
     expect(resolveInputTokens).not.toHaveBeenCalled();
+  });
+
+  it("records a function call passed to trackGoogleUsageAsync by hand as END_SEQUENCE", async () => {
+    await meterResponse({
+      candidates: [{ content: { parts: FUNCTION_CALL_PARTS }, finishReason: "STOP" }],
+    });
+
+    expect(sendToRevenium).toHaveBeenCalledWith(
+      expect.objectContaining({ stopReason: "END_SEQUENCE" }),
+      undefined,
+    );
+  });
+
+  it.each([
+    {
+      shape: "a lower-case finish reason",
+      response: {
+        candidates: [{ content: { parts: FUNCTION_CALL_PARTS }, finishReason: "stop" }],
+      },
+    },
+    {
+      shape: "the finish reason at the top level",
+      response: {
+        candidates: [{ content: { parts: FUNCTION_CALL_PARTS } }],
+        finishReason: "STOP",
+      },
+    },
+  ])("keeps a function call passed by hand with $shape as END", async ({ response }) => {
+    await meterResponse(response);
+
+    expect(sendToRevenium).toHaveBeenCalledWith(
+      expect.objectContaining({ stopReason: "END" }),
+      undefined,
+    );
+  });
+
+  it.each([
+    { shape: "missing", parts: undefined },
+    { shape: "null", parts: null },
+    { shape: "a string", parts: "hi" },
+    { shape: "an object", parts: {} },
+    { shape: "a list holding null", parts: [null] },
+  ])("reads parts that are $shape as no function call", async ({ parts }) => {
+    await meterResponse({ candidates: [{ content: { parts }, finishReason: "STOP" }] });
+
+    expect(sendToRevenium).toHaveBeenCalledTimes(1);
+    expect(sendToRevenium).toHaveBeenCalledWith(
+      expect.objectContaining({ stopReason: "END" }),
+      undefined,
+    );
   });
 });

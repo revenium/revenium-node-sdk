@@ -1,5 +1,11 @@
 import { randomUUID } from "crypto";
-import type { Content, ContentListUnion, PartUnion } from "@google/genai";
+import type {
+  Candidate,
+  Content,
+  ContentListUnion,
+  GenerateContentResponse,
+  PartUnion,
+} from "@google/genai";
 import { Subscriber, UsageMetadata } from "../_core/types/index.js";
 import { getLogger } from "../_core/config/manager.js";
 import { PROVIDER_LABELS } from "../_core/constants.js";
@@ -9,7 +15,7 @@ import { sendToRevenium } from "../_core/metering/api-client.js";
 import { resolveReportedCount } from "../_core/metering/cache-tokens.js";
 import { MODEL_HOSTS } from "../_core/metering/provider-call-fields.js";
 import { buildPayload } from "../_core/metering/payload-builder.js";
-import { ERROR_STOP_REASON } from "../_core/stop-reason-mapper.js";
+import { ERROR_STOP_REASON, mapStopReason } from "../_core/stop-reason-mapper.js";
 import { printUsageSummary } from "../_core/prompt/summary-printer.js";
 import { withProviderError } from "../_core/metadata/metadata-builder.js";
 import { readableText } from "../_core/enforcement/identity.js";
@@ -29,6 +35,9 @@ import {
 } from "./types.js";
 
 const MIDDLEWARE_SOURCE = "revenium-google-node";
+const COMPLETED_FINISH_REASON = "STOP";
+const COMPLETED_STOP_REASON = "END";
+const FUNCTION_CALL_FINISH_REASON = "function_call";
 
 const ASPECT_RATIO_TO_RESOLUTION: Record<string, string> = {
   "1:1": "1024x1024",
@@ -307,6 +316,59 @@ export function mergeStreamedGoogleResponse(previous: any, chunk: any): any {
   });
 }
 
+function primaryCandidateOf(response?: GenerateContentResponse | null): Candidate | undefined {
+  const candidates = response?.candidates;
+  return Array.isArray(candidates) ? candidates.find((candidate) => !candidate?.index) : undefined;
+}
+
+export interface AnswerEnding {
+  finishReason?: string;
+  callsFunction: boolean;
+}
+
+export function readAnswerEnding(
+  response?: GenerateContentResponse | null,
+  previous?: AnswerEnding,
+): AnswerEnding {
+  const candidate = primaryCandidateOf(response);
+  const parts = candidate?.content?.parts;
+  return {
+    finishReason: candidate?.finishReason ?? previous?.finishReason,
+    callsFunction:
+      previous?.callsFunction ||
+      (Array.isArray(parts) && parts.some((part) => Boolean(part?.functionCall))),
+  };
+}
+
+function resolveStopReason(response: any, answerEnding: AnswerEnding): string {
+  const stopReason = mapGoogleFinishReason(extractFinishReason(response), COMPLETED_STOP_REASON);
+  const stoppedToCallFunction =
+    answerEnding.finishReason === COMPLETED_FINISH_REASON && answerEnding.callsFunction;
+  return stopReason === COMPLETED_STOP_REASON && stoppedToCallFunction
+    ? mapStopReason(FUNCTION_CALL_FINISH_REASON)
+    : stopReason;
+}
+
+export function extractAnswerText(chunk: GenerateContentResponse): string {
+  return (primaryCandidateOf(chunk)?.content?.parts ?? [])
+    .filter((part) => !part?.thought)
+    .map((part) => part?.text ?? "")
+    .join("");
+}
+
+export function withAnswerText(
+  response: GenerateContentResponse,
+  text: string,
+): GenerateContentResponse {
+  const [candidate, ...otherCandidates] = response.candidates ?? [];
+  return withGoogleResponseFields(response, {
+    candidates: [
+      { ...candidate, content: { role: "model", parts: [{ text }] } },
+      ...otherCandidates,
+    ],
+  });
+}
+
 export function toPositiveCount(value: unknown): number | undefined {
   return typeof value === "number" && Number.isFinite(value) && value > 0 ? value : undefined;
 }
@@ -381,12 +443,20 @@ export async function trackGoogleUsageAsync(params: {
   error?: unknown;
   enforcementScope?: EnforcementCriteria;
 }): Promise<void> {
+  await recordGoogleUsage(params);
+}
+
+type RecordedGoogleUsage = Parameters<typeof trackGoogleUsageAsync>[0] & {
+  answerEnding?: AnswerEnding;
+};
+
+export async function recordGoogleUsage(params: RecordedGoogleUsage): Promise<void> {
   const logger = getLogger();
 
   const failed = params.error !== undefined;
   const stopReason = failed
     ? ERROR_STOP_REASON
-    : mapGoogleFinishReason(extractFinishReason(params.response), "END");
+    : resolveStopReason(params.response, params.answerEnding ?? readAnswerEnding(params.response));
   const confidenceScore = extractConfidenceScore(params.response);
 
   const providedMeta = mapGoogleUsageMetadata(params.usageMetadata);

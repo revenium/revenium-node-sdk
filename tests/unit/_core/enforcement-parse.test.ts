@@ -145,12 +145,14 @@ describe("parseEnforcementRulesResponse", () => {
     expect(rules[0].periodType).toBe("WEEKLY");
   });
 
-  it("returns [] for unknown shapes without throwing", () => {
-    expect(parseEnforcementRulesResponse(null).rules).toEqual([]);
-    expect(parseEnforcementRulesResponse({}).rules).toEqual([]);
-    expect(parseEnforcementRulesResponse({ rules: "nope" }).rules).toEqual([]);
-    expect(parseEnforcementRulesResponse("string").rules).toEqual([]);
-  });
+  it.each([null, {}, { rules: "nope" }, "string"])(
+    "throws on a body that holds no list of rules: %j",
+    (body) => {
+      expect(() => parseEnforcementRulesResponse(body)).toThrow(
+        "Enforcement rules response holds no list of rules",
+      );
+    },
+  );
 
   it("drops malformed items without failing the whole batch", () => {
     const { rules } = parseEnforcementRulesResponse({

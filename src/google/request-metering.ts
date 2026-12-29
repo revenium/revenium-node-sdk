@@ -16,11 +16,15 @@ import { ensureGoogleConfig } from "./config.js";
 import {
   buildGoogleEnforcementCriteria,
   countGoogleEmbeddingTokens,
+  extractAnswerText,
   generateTransactionId,
   googleContentsToPrompts,
   mergeStreamedGoogleResponse,
+  readAnswerEnding,
+  recordGoogleUsage,
   shouldCaptureGooglePrompts,
-  trackGoogleUsageAsync,
+  type AnswerEnding,
+  withAnswerText,
   withGoogleResponseFields,
 } from "./utils.js";
 
@@ -35,7 +39,7 @@ export type ForwardRequest<P, R> = (params: Omit<P, "usageMetadata">) => Promise
 type MeteredParameters = GenerateContentParameters | EmbedContentParameters;
 type ContinuationConfig = { automaticContinuation?: boolean | null };
 type ContinuableCandidate = { finishReason?: unknown; continuationToken?: string };
-type TrackedRequest = Parameters<typeof trackGoogleUsageAsync>[0];
+type TrackedRequest = Parameters<typeof recordGoogleUsage>[0];
 
 type RequestContext = Pick<
   TrackedRequest,
@@ -52,7 +56,13 @@ type RequestContext = Pick<
 
 type RequestOutcome = Pick<
   TrackedRequest,
-  "operationType" | "isStreaming" | "response" | "error" | "timeToFirstToken" | "resolveInputTokens"
+  | "operationType"
+  | "isStreaming"
+  | "response"
+  | "error"
+  | "timeToFirstToken"
+  | "resolveInputTokens"
+  | "answerEnding"
 >;
 
 function systemInstructionOf(params: MeteredParameters) {
@@ -106,7 +116,7 @@ async function openRequest<P extends MeteredParameters>(
 function meter(context: RequestContext, outcome: RequestOutcome): void {
   const { config, ...request } = context;
   void runWithCallConfig(config, () =>
-    trackGoogleUsageAsync({ ...request, ...outcome, endTime: new Date() }),
+    recordGoogleUsage({ ...request, ...outcome, endTime: new Date() }),
   ).catch((error) => getLogger().warn("Google metering failed", { error: getErrorMessage(error) }));
 }
 
@@ -131,6 +141,9 @@ async function* meterStream(
   let firstTokenTime: number | undefined;
   let mergedResponse: GenerateContentResponse | null = null;
   let metered = false;
+  let answerText = "";
+  let answerEnding: AnswerEnding | undefined;
+  const capturesAnswer = context.prompts !== undefined;
 
   const meterOnce = (error?: unknown): void => {
     if (metered) return;
@@ -138,9 +151,13 @@ async function* meterStream(
     meter(context, {
       operationType: "CHAT",
       isStreaming: true,
-      response: mergedResponse,
+      response:
+        mergedResponse && capturesAnswer
+          ? withAnswerText(mergedResponse, answerText)
+          : mergedResponse,
       timeToFirstToken: firstTokenTime ? firstTokenTime - context.startTime.getTime() : undefined,
       error,
+      answerEnding,
     });
   };
 
@@ -148,6 +165,8 @@ async function* meterStream(
     for await (const chunk of stream) {
       firstTokenTime ??= Date.now();
       mergedResponse = mergeStreamedGoogleResponse(mergedResponse, chunk);
+      answerEnding = readAnswerEnding(chunk, answerEnding);
+      if (capturesAnswer) answerText += extractAnswerText(chunk);
       yield chunk;
     }
   } catch (error) {

@@ -1,0 +1,184 @@
+name: Publish
+
+on:
+  push:
+    tags: ["v*"]
+  pull_request:
+    paths: [".github/workflows/publish.yml"]
+  workflow_dispatch:
+    inputs:
+      inject_eicar:
+        description: "Pack the harmless EICAR anti-virus test file into the package; the scan must then fail"
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: publish-${{ github.ref }}
+  cancel-in-progress: false
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  build:
+    name: Build
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Check out the full history
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Require the tag to match the package version and to be on main
+        if: github.event_name == 'push'
+        run: |
+          version=$(jq -r .version package.json)
+          if [ "$GITHUB_REF_NAME" != "v$version" ]; then
+            echo "::error::Tag $GITHUB_REF_NAME does not match version $version in package.json"
+            exit 1
+          fi
+          if ! git merge-base --is-ancestor HEAD origin/main; then
+            echo "::error::Tag $GITHUB_REF_NAME points at a commit that is not on main"
+            exit 1
+          fi
+
+      - name: Require no runtime dependencies, since the scan covers only the package and the lockfile
+        run: |
+          if ! jq -e '(.dependencies // {}) + (.optionalDependencies // {}) | length == 0' package.json > /dev/null; then
+            echo "::error::package.json declares runtime dependencies that the malware scan does not cover"
+            exit 1
+          fi
+          required_peers=$(jq -r '(.peerDependenciesMeta // {}) as $meta | .peerDependencies // {} | keys | map(select($meta[.].optional != true)) | join(", ")' package.json)
+          if [ -n "$required_peers" ]; then
+            echo "::error::package.json declares required peer dependencies that npm installs for customers: $required_peers"
+            exit 1
+          fi
+
+      - name: Set up Node.js
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 22
+          package-manager-cache: false
+
+      - name: Install the locked dependencies
+        run: npm ci
+
+      - name: Build
+        run: npm run build
+
+      - name: Add the EICAR test file
+        if: inputs.inject_eicar
+        run: printf '%s%s%s' 'X5O!P%@AP[4\PZX54(P^)7CC)7}$' 'EICAR-STANDARD-ANTIVIRUS-TEST-FILE!$' 'H+H*' > dist/eicar.com
+
+      - name: Pack the package
+        run: |
+          mkdir release
+          npm pack --ignore-scripts --pack-destination release
+
+      - name: Upload the package
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: release
+          path: release/
+          if-no-files-found: error
+
+  scan:
+    name: Malware scan
+    needs: build
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Check out the lockfile the package was built from
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Download the package
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: release
+          path: release
+
+      - name: Scan the package and its lockfile
+        uses: revenium/.github/malware-scan@24230a826a71f533f16a512a331e677e2456d40a
+        with:
+          path: release
+          lockfiles: package-lock.json
+
+  publish:
+    name: Publish to npm
+    needs: scan
+    if: >-
+      github.event_name == 'push' && github.ref_type == 'tag'
+      && github.repository == 'revenium/revenium-node-sdk'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    environment:
+      name: npm
+      url: https://www.npmjs.com/package/@revenium/middleware
+    permissions:
+      id-token: write
+    steps:
+      - name: Download the package
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: release
+          path: release
+
+      - name: Download the scan report
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: malware-scan-report
+          path: scan-report
+
+      - name: Require the package to have the checksum that was scanned
+        run: |
+          sha256=$(sha256sum release/*.tgz | cut -d' ' -f1)
+          if ! jq -e --arg sha256 "$sha256" \
+            '.verdict == "clean" and ([.files[].sha256] == [$sha256])' scan-report/report.json > /dev/null; then
+            echo "::error::The package ($sha256) is not the one clean file recorded in the scan report"
+            exit 1
+          fi
+          echo "$sha256 matches the scan report"
+
+      - name: Set up Node.js 24, whose npm 11.5.1 or later supports trusted publishing
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 24
+          registry-url: https://registry.npmjs.org
+          package-manager-cache: false
+
+      - name: Publish with npm trusted publishing
+        run: npm publish --ignore-scripts --access public ./release/*.tgz
+
+  release:
+    name: Attach the scan report to the GitHub release
+    needs: publish
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: write
+    steps:
+      - name: Download the scan report
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: malware-scan-report
+          path: scan-report
+
+      - name: Attach the scan report to the release, creating the release when the tag has none
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          if gh release view "$GITHUB_REF_NAME" > /dev/null 2>&1; then
+            gh release upload "$GITHUB_REF_NAME" scan-report/report.json --clobber
+          else
+            gh release create "$GITHUB_REF_NAME" scan-report/report.json --verify-tag --title "$GITHUB_REF_NAME" \
+              --notes "Published to https://www.npmjs.com/package/@revenium/middleware/v/${GITHUB_REF_NAME#v}. The malware scan report for the published package is attached."
+          fi

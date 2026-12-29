@@ -39,7 +39,7 @@ import {
   extractModelName,
   extractModelHost,
 } from "./provider-mapper.js";
-import { extractUsageTokens, resolveMeteredModel, type ExtractedUsageTokens } from "./usage.js";
+import { extractUsageTokens, type ExtractedUsageTokens } from "./usage.js";
 import type { ReveniumPayload, Subscriber, UsageMetadata } from "../_core/types/index.js";
 import type {
   LiteLLMUsageMetadata,
@@ -95,7 +95,7 @@ export async function sendReveniumMetrics(
     actualServiceTier?: string;
     enforcementScope?: EnforcementCriteria;
   },
-): Promise<void> {
+): Promise<"key-unusable" | void> {
   const logger = getLogger();
   const litellmConfig = getLiteLLMConfig();
 
@@ -153,6 +153,7 @@ export async function sendReveniumMetrics(
     cacheCreationTokenCount: data.cacheCreationTokens,
     cacheCreation5mTokenCount: data.cacheCreation5mTokens,
     cacheCreation1hTokenCount: data.cacheCreation1hTokens,
+    cacheCreation12hTokenCount: data.cacheCreation12hTokens,
     cacheReadTokenCount: data.cachedTokens,
     totalTokenCount: data.totalTokens,
     inputTokenCost: data.inputTokenCost,
@@ -214,7 +215,7 @@ export async function sendReveniumMetrics(
   };
 
   try {
-    await sendToRevenium(payload, data.enforcementScope);
+    return await sendToRevenium(payload, data.enforcementScope);
   } finally {
     printUsageSummary(payload);
   }
@@ -223,9 +224,21 @@ export async function sendReveniumMetrics(
 export function trackUsageAsync(trackingData: Parameters<typeof sendReveniumMetrics>[0]): void {
   const logger = getLogger();
 
+  const isFailSilent = (): boolean => resolveConfig()?.failSilent ?? DEFAULT_CONFIG.FAIL_SILENT;
+
   sendReveniumMetrics(trackingData)
-    .then(() => {
-      logger.debug("Revenium tracking completed successfully", {
+    .then((delivery) => {
+      if (delivery !== "key-unusable") {
+        logger.debug("Revenium tracking completed successfully", {
+          requestId: trackingData.requestId,
+        });
+        return;
+      }
+
+      if (isFailSilent()) return;
+
+      logger.error("Revenium tracking failed", {
+        error: "the Revenium API key is malformed",
         requestId: trackingData.requestId,
       });
     })
@@ -235,7 +248,7 @@ export function trackUsageAsync(trackingData: Parameters<typeof sendReveniumMetr
         requestId: trackingData.requestId,
       };
 
-      if (resolveConfig()?.failSilent ?? DEFAULT_CONFIG.FAIL_SILENT) {
+      if (isFailSilent()) {
         logger.warn("Revenium tracking failed", details);
         return;
       }
@@ -341,9 +354,10 @@ export function extractMetadataFromHeaders(headers: Record<string, string>): Lit
 export function extractUsageFromResponse(
   response: LiteLLMChatCompletionResponse,
   model: string,
+  servedDeployment?: string,
 ): ExtractedUsageTokens & { finishReason: string | null } {
   return {
-    ...extractUsageTokens(response.usage, resolveMeteredModel(model, response.model)),
+    ...extractUsageTokens(response.usage, model, response.model, servedDeployment),
     finishReason: response.choices?.[0]?.finish_reason || null,
   };
 }

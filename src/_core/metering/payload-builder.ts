@@ -7,7 +7,12 @@ import {
   ReveniumPayload,
   UsageMetadata,
 } from "../types/index.js";
-import { buildMetadataFields, resolvePromptContextFields } from "../metadata/metadata-builder.js";
+import {
+  buildMetadataFields,
+  resolveImageLineageFields,
+  resolvePromptContextFields,
+  resolveVideoLineageFields,
+} from "../metadata/metadata-builder.js";
 import {
   getEnvironment,
   getRegion,
@@ -21,10 +26,12 @@ import {
 } from "../metadata/trace-fields.js";
 import {
   IMAGE_OPERATION_SUBTYPES,
+  IMAGE_SUBTYPE_HAS_SOURCE_IMAGE,
   VIDEO_OPERATION_SUBTYPES,
-  resolveAudioBillingUnit,
+  resolveAudioBilling,
   resolveAudioOperationSubtype,
   resolveOperationSubtype,
+  toAcceptedAudioSubtype,
   toMeteringBillingUnit,
   type AudioOperationSubtype,
   type ImageOperationSubtype,
@@ -37,6 +44,7 @@ import { DEFAULT_IMAGE_MODEL } from "../constants.js";
 
 const DEFAULT_IMAGE_RESOLUTION = "1024x1024";
 const TRANSLATION_TARGET_LANGUAGE = "en";
+const BACKEND_IMAGE_FORMAT_COLUMN_MAX_LENGTH = 20;
 
 const AUDIO_FIELD_MAX_LENGTHS = {
   language: 10,
@@ -52,10 +60,21 @@ export type AudioFieldSources = Partial<Record<AudioTextField | "sampleRate", un
 
 type AudioFields = Pick<ReveniumPayload, AudioTextField | "sampleRate" | "isRealtime">;
 
-function fitsAudioColumn(field: AudioTextField, value: unknown): value is string {
+type ImageFields = Pick<
+  ReveniumPayload,
+  "format" | "sourceImageProvided" | "revisedPromptProvided"
+>;
+
+interface ImageFieldSources {
+  format?: unknown;
+  revisedPromptProvided?: boolean;
+  requestCarriesSourceImage?: boolean;
+}
+
+function fitsMeteringColumn(field: string, value: unknown, maxLength: number): value is string {
   if (typeof value !== "string" || value.length === 0) return false;
-  if (value.length <= AUDIO_FIELD_MAX_LENGTHS[field]) return true;
-  getLogger().debug("Audio field longer than the metering API accepts was left out", {
+  if (value.length <= maxLength) return true;
+  getLogger().debug("Media field longer than the metering API accepts was left out", {
     field,
     length: value.length,
   });
@@ -73,9 +92,26 @@ export function buildAudioFields(
   const fields: AudioFields = { isRealtime: subtype === "realtime" };
   for (const field of Object.keys(AUDIO_FIELD_MAX_LENGTHS) as AudioTextField[]) {
     const value = sources[field];
-    if (fitsAudioColumn(field, value)) fields[field] = value;
+    if (fitsMeteringColumn(field, value, AUDIO_FIELD_MAX_LENGTHS[field])) fields[field] = value;
   }
   if (isPositiveInteger(sources.sampleRate)) fields.sampleRate = sources.sampleRate;
+  return fields;
+}
+
+export function buildImageFields(
+  subtype: ImageOperationSubtype,
+  sources: ImageFieldSources,
+): ImageFields {
+  const fields: ImageFields = {
+    sourceImageProvided:
+      IMAGE_SUBTYPE_HAS_SOURCE_IMAGE[subtype] || sources.requestCarriesSourceImage === true,
+  };
+  if (fitsMeteringColumn("format", sources.format, BACKEND_IMAGE_FORMAT_COLUMN_MAX_LENGTH)) {
+    fields.format = sources.format;
+  }
+  if (sources.revisedPromptProvided !== undefined) {
+    fields.revisedPromptProvided = sources.revisedPromptProvided;
+  }
   return fields;
 }
 
@@ -236,8 +272,13 @@ export function buildImagePayload(
     response_format: request.response_format || "url",
   };
 
-  if (operationSubtype === "generation") {
-    attributes.revised_prompt_provided = response?.data?.[0]?.revised_prompt !== undefined;
+  const revisedPromptProvided =
+    operationSubtype === "generation"
+      ? response?.data?.some((image: any) => typeof image?.revised_prompt === "string") === true
+      : undefined;
+
+  if (revisedPromptProvided !== undefined) {
+    attributes.revised_prompt_provided = revisedPromptProvided;
   } else if (operationSubtype === "edit") {
     attributes.has_mask = request.mask !== undefined;
   }
@@ -273,6 +314,11 @@ export function buildImagePayload(
     resolution,
     quality,
     style,
+    ...buildImageFields(operationSubtype, {
+      format: request.response_format,
+      revisedPromptProvided,
+    }),
+    ...resolveImageLineageFields(usageMetadata),
     attributes,
   };
 }
@@ -296,9 +342,10 @@ export function buildAudioPayload(
   const now = new Date().toISOString();
   const requestTime = new Date(startTime).toISOString();
   const metadataFields = buildMetadataFields(usageMetadata);
+  const performedSubtype = toAcceptedAudioSubtype(detectedSubtype);
   const operationSubtype = resolveAudioOperationSubtype(
     metadataFields.operationSubtype,
-    detectedSubtype,
+    performedSubtype,
   );
 
   const attributes: Record<string, unknown> = {};
@@ -310,11 +357,14 @@ export function buildAudioPayload(
   const requestedCharacterCount =
     failed || typeof request.input !== "string" ? 0 : request.input.length;
   const audioUsage = readAudioUsage(response);
-  const billingUnit = resolveAudioBillingUnit(
+  const { unit: billingUnit, pricedSubtype } = resolveAudioBilling(
     operationSubtype,
-    requestedCharacterCount,
-    audioUsage.durationSeconds,
-    audioUsage.audioTokenCount,
+    performedSubtype,
+    {
+      characterCount: requestedCharacterCount,
+      durationSeconds: audioUsage.durationSeconds,
+      audioTokenCount: audioUsage.audioTokenCount,
+    },
   );
   const producesAudio =
     operationSubtype === "tts" || operationSubtype === "speech" || operationSubtype === "synthesis";
@@ -377,7 +427,7 @@ export function buildAudioPayload(
     timeToFirstToken: undefined,
     ...metadataFields,
     ...resolveEnvDefaultedFields(metadataFields),
-    operationSubtype,
+    operationSubtype: pricedSubtype,
     billingUnit: toMeteringBillingUnit(billingUnit),
     durationSeconds,
     characterCount,
@@ -472,6 +522,7 @@ export function buildVideoPayload(
     asyncOperation: extra?.asyncJobId ? true : undefined,
     completionStatus: resolveVideoCompletionStatus(extra?.failure),
     resolution: extra?.resolution,
+    ...resolveVideoLineageFields(usageMetadata),
     attributes,
   };
 }

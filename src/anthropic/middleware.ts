@@ -1,6 +1,7 @@
 import { UsageMetadata, ReveniumPayload, PricingTier } from "../_core/types/index.js";
 import { getLogger } from "../_core/config/manager.js";
 import { resolveConfig } from "../_core/config/call-config.js";
+import { requireSendableApiKey } from "../_core/config/validator.js";
 import { sendToRevenium } from "../_core/metering/api-client.js";
 import { isBufferedForRetry } from "../_core/metering/buffer.js";
 import { buildPayload } from "../_core/metering/payload-builder.js";
@@ -368,6 +369,21 @@ export function reconstructResponseFromChunks(chunks: any[], model: string): any
   };
 }
 
+function fitsInRequestHeader(value: string): boolean {
+  try {
+    new Headers({ "x-api-key": value });
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+function rejectUnsentRecord(apiKey: string): void {
+  // A line break fails before any request leaves, which counts as a network failure:
+  // trackUsageAsync() has always resolved for it, even with failSilent off.
+  if (fitsInRequestHeader(apiKey)) requireSendableApiKey(apiKey);
+}
+
 export function trackUsageAsync(data: AnthropicTrackingData): Promise<void> {
   const config = resolveConfig();
   const logger = getLogger();
@@ -436,7 +452,8 @@ export function trackUsageAsync(data: AnthropicTrackingData): Promise<void> {
             : undefined,
       });
 
-      await sendToRevenium(payload!, data.enforcementScope);
+      const delivery = await sendToRevenium(payload!, data.enforcementScope);
+      if (delivery === "key-unusable" && !failSilent) rejectUnsentRecord(config.reveniumApiKey);
     } catch (error) {
       const details = {
         error: error instanceof Error ? error.message : String(error),

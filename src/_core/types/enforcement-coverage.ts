@@ -63,11 +63,23 @@ export interface CoverageWhyApplies {
   includeDescendants?: boolean | null;
 }
 
+type OpenEnum<T extends string> = T | (string & {});
+
+export type CoverageStackSection =
+  | "BLOCKING_NOW"
+  | "ENFORCED_UNDER_LIMIT"
+  | "WARN_ONLY"
+  | "SHADOW"
+  | "ALERTS"
+  | "SWITCHED_OFF";
+
+export type CoveragePeriodEndAction = "RESTORE_LIMIT" | "RETURN_TO_SHARED_LIMIT";
+
 export interface CoverageStackRow {
   ruleId: string;
   kind: string;
   name: string;
-  section: string;
+  section: OpenEnum<CoverageStackSection>;
   status: string;
   locked: boolean;
   whyApplies: CoverageWhyApplies;
@@ -83,6 +95,10 @@ export interface CoverageStackRow {
   windowEnd: string | null;
   action: string;
   denyMessage: string | null;
+  hardLimitUntil?: string | null;
+  hardLimitAfter?: number | null;
+  periodEndAction?: OpenEnum<CoveragePeriodEndAction> | null;
+  periodEndsAt?: string | null;
   stillBlockedBy?: string[] | null;
 }
 
